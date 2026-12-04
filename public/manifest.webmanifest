@@ -1,0 +1,21 @@
+{
+  "name": "DayDiff · 计划-实际对账本",
+  "short_name": "DayDiff",
+  "description": "把周期性日常当分母，每天把计划与实际结一次账。",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#F6F5F1",
+  "theme_color": "#F6F5F1",
+  "lang": "zh-Hans-CN",
+  "icons": [
+    { "src": "./icon.svg", "type": "image/svg+xml", "sizes": "any", "purpose": "any" },
+    { "src": "./icon-192.png", "type": "image/png", "sizes": "192x192", "purpose": "any" },
+    { "src": "./icon-512.png", "type": "image/png", "sizes": "512x512", "purpose": "any" },
+    { "src": "./icon-512.png", "type": "image/png", "sizes": "512x512", "purpose": "maskable" }
+  ],
+  "shortcuts": [
+    { "name": "今日", "short_name": "今日", "url": "./#/today", "icons": [{ "src": "./icon-192.png", "sizes": "192x192" }] },
+    { "name": "结今天的账", "short_name": "对账", "url": "./#/reconcile", "icons": [{ "src": "./icon-192.png", "sizes": "192x192" }] }
+  ]
+}

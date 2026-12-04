@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">DayDiff</string>
+    <string name="title_activity_main">DayDiff</string>
+    <string name="package_name">zone.qoder.daydiff</string>
+    <string name="custom_url_scheme">zone.qoder.daydiff</string>
+</resources>

@@ -1,0 +1,130 @@
+/* DayDiff 设计 token —— design.md §4 的唯一实现处
+ * §9 验收要求：src/ 下除本目录外不得出现裸 hex / 裸 28px|64px|56px。
+ * C2 落地版：0 webfont（中文衬线全量 ≈1MB，会顶穿 §7 的 200KB 首包），纸感靠颜色、网格、方角、等宽数字撑。
+ */
+
+:root {
+  /* §4.3 字体：变量必须声明在 :root */
+  --f-body: -apple-system, "PingFang SC", "HarmonyOS Sans SC", "MiSans", "Microsoft YaHei", sans-serif;
+  /* 11-24 定 B 档：标题不再用衬线，靠字号＋字重撑。变量名留着，是为了让 6 处标题一次换完 */
+  --f-display: -apple-system, "PingFang SC", "HarmonyOS Sans SC", "MiSans", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
+  --f-num: var(--f-body);
+
+  /* DayDiff 风格参考的浅色底与语义色 */
+  --bg: #F6F5F1;
+  --surface: #FFFFFF;
+  --border: #E8E6DF;
+  --grid: #ECEAE4;
+  --neutral-soft: #EFEEE9;
+  --ink-1: #22252B;
+  --ink-2: #606872;
+  --ink-3: #90959C;
+  --accent: #2E6F6B;
+  --accent-soft: #E4EFED;
+  --on-accent: #FFFFFF;
+  --plan: #3F5E8C;
+  --plan-soft: #E4EAF3;
+  --actual: #8A5C33;
+  --baseline: #B8B8AE;
+  --routine: #2E6F6B;
+  --routine-soft: var(--accent-soft);
+  --notice-soft: #F6EDD9;
+  --notice-ink: #8A6414;
+  --urgent-soft: #F5E4DD;
+  --warn-ink: #9A4630;
+  --done-soft: #E3EFE5;
+  --done-border: #C4DACB;
+  --done-mark: #6FA37F;
+  --icon-button: #737983;
+
+  /* 时间轴用独立的计划色和实录色，入口动作继续用青绿 */
+  --actual-soft: color-mix(in srgb, var(--actual) 7%, var(--surface));
+  --baseline-fill: color-mix(in srgb, var(--baseline) 18%, var(--surface));
+  --gap-line: color-mix(in srgb, var(--ink-3) 31%, transparent);
+  --hairline: color-mix(in srgb, var(--border) 70%, transparent);
+
+  /* §4.2 七桶色块 + 文字（浅底文字）；三重编码规则：色 + 形/纹理 + 文字图标，缺一不可 */
+  --b-done: #6FA37F;      --b-done-ink: #3D6F4F;
+  --b-over: #BD8F3C;      --b-over-ink: #8A6414;
+  --b-early: #5D80AB;     --b-early-ink: #3F5E8C;
+  --b-defer: #818089;     --b-defer-ink: #5F5E6A;
+  --b-miss: #B1604C;      --b-miss-ink: #9A4630;
+  --b-unknown: #7E817F;   --b-unknown-ink: #606872;
+  --b-unplanned: #A6773F; --b-unplanned-ink: #7F5A2C;
+  --b-fill: 12%;
+
+  /* §4.4 栅格：--hour 是刻度/网格/吸附/块高四者的唯一来源，媒体查询里只改它 */
+  --hour: 64px;
+  --grid-slot: calc(var(--hour) / 4);   /* 16px = 15min */
+  --block-bar: 3px;                     /* 左边线：计划=蓝墨、实录=棕朱 */
+  --tap: 44px;                          /* 触控目标只扩可点区，不拉视觉高度 */
+
+  --sp-1: 4px; --sp-2: 8px; --sp-3: 12px; --sp-4: 16px; --sp-6: 24px; --sp-8: 32px;
+  --pad-page: 20px;
+  --pad-card: var(--sp-4);
+  --nav-height: 60px;
+  --dock-height: calc(var(--tap) + var(--sp-2) * 2);
+  --tile: 44px;
+
+  --r-block: 8px; --r-chip: 999px; --r-card: 17px; --r-sheet: 23px; --r-phone: 13px;
+  --sh-pop: 0 8px 26px rgba(34, 37, 43, 0.13);
+
+  /* §4.5 动效 */
+  --dur-move: 150ms; --dur-pop: 200ms; --ease-out: ease-out;
+  --stagger: 30ms; --stagger-max: 8;
+
+  --fs-meta: .8125rem; --fs-body: .9375rem; --fs-card: 1.125rem;
+  --fs-page: 1.875rem; --fs-date: 1.625rem; --fs-compact: .75rem;
+  --fs-num-lg: 1.5rem; --fs-num-xl: 2.125rem;
+  --lh-body: 1.45; --lh-title: 1.2;
+}
+
+/* §4.6 深色＝夜账本：变量级切换，组件不动。暖黑而非纯黑（纯黑会让账本变终端） */
+[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #1A1814;
+  --surface: #24221D;
+  --border: #3C3931;
+  --grid: #322F28;
+  --neutral-soft: #37352E;
+  --ink-1: #F1EEE6;
+  --ink-2: #BCB9AF;
+  --ink-3: #88867B;
+  --accent: #8BC8C0;
+  --accent-soft: #283E39;
+  --on-accent: #181E1B;
+  --plan: #A9BCDF;
+  --plan-soft: #2E3849;
+  --actual: #DBAE7B;
+  --routine: #8BC8C0;
+  --notice-soft: #41351D;
+  --notice-ink: #E7C479;
+  --urgent-soft: #473127;
+  --warn-ink: #F0A890;
+  --done-soft: #293B2E;
+  --done-border: #496755;
+  --done-mark: #89B796;
+  --icon-button: #BDB9AF;
+  --baseline-fill: color-mix(in srgb, var(--baseline) 26%, var(--surface));
+  --gap-line: color-mix(in srgb, var(--ink-3) 62%, transparent);
+  --sh-pop: 0 10px 28px rgba(0, 0, 0, 0.5), 0 1px 2px rgba(0, 0, 0, 0.4);
+  --b-done-ink: #A1CFAD;
+  --b-over-ink: #E0B44E;
+  --b-early-ink: #86BEDB;
+  --b-defer-ink: #B9B6C3;
+  --b-miss-ink: #F0A890;
+  --b-unknown-ink: #A9A392;
+  --b-unplanned-ink: #D3A05E;
+  --b-fill: 18%;
+}
+
+@media (max-width: 640px) {
+  :root { --hour: 56px; }
+}
+@media (max-width: 22.5rem) {
+  :root { --pad-page: var(--sp-4); --pad-card: var(--sp-3); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root { --dur-move: 0ms; --dur-pop: 0ms; --stagger: 0ms; }
+}

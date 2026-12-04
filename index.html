@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="zh-Hans-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <link rel="apple-touch-icon" href="./apple-touch-icon.png" />
+    <meta name="theme-color" content="#F6F5F1" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#1A1814" media="(prefers-color-scheme: dark)" />
+    <meta name="description" content="DayDiff · 计划-实际对账本：把周期日常当分母，每天结一次账。" />
+    <link rel="manifest" href="./manifest.webmanifest" />
+    <title>DayDiff · 计划-实际对账本</title>
+    <script>
+      // 深色 FOUC 防护：首帧前定 data-theme（design §4.6），禁止用 JS effect 切主题
+      (function () { try { var s = localStorage.getItem('daydiff.theme') || 'auto'; var d = s === 'dark' || (s === 'auto' && matchMedia('(prefers-color-scheme: dark)').matches); document.documentElement.dataset.theme = d ? 'dark' : 'light'; } catch (e) {} })();
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="./src/main.tsx"></script>
+  </body>
+</html>

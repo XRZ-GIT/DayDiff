@@ -1,0 +1,20 @@
+{
+	"appId": "zone.qoder.daydiff",
+	"appName": "DayDiff",
+	"webDir": "dist",
+	"android": {
+		"allowBackup": true,
+		"alternateIconName": null
+	},
+	"plugins": {
+		"LocalNotifications": {
+			"smallIcon": "ic_stat_icon_config_sample",
+			"iconColor": "#488AFF",
+			"largeIcon": "ic_launcher"
+		}
+	},
+	"server": {
+		"hostname": "localhost",
+		"androidScheme": "https"
+	}
+}

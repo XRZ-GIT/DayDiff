@@ -1,0 +1,129 @@
+/* 基座与原子件：只消费 tokens.css 的变量，出现裸 hex 即违反 §9
+ * C2 的标题白名单（§4.3）：仅 .page-title / .card-title / .btn-lg / .chip-lg，且必须 ≥15px、≤12 字
+ * 11-24 定 B 档之后，--f-display 本身已是无衬线栈（标题靠字号＋字重），衬线由 check.mjs「屏上无衬线」拦住
+ */
+
+*, *::before, *::after { box-sizing: border-box; }
+html, body, #root { height: 100%; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink-1);
+  font-family: var(--f-body);
+  font-size: var(--fs-body);
+  line-height: var(--lh-body);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+h1, h2, h3, h4, p, ul, ol, figure { margin: 0; }
+ul, ol { padding: 0; list-style: none; }
+button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; }
+input, textarea, select { font: inherit; color: inherit; }
+input:is([type="checkbox"], [type="radio"]) { accent-color: var(--accent); }
+a { color: var(--accent); text-decoration: none; }
+:disabled { color: var(--ink-3); cursor: not-allowed; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+/* 字号阶梯与字体分工（§4.3） */
+.page-title { font-family: var(--f-display); font-weight: 700; letter-spacing: -0.01em; font-size: var(--fs-page); line-height: var(--lh-title); }
+.card-title { font-family: var(--f-display); font-weight: 600; font-size: var(--fs-card); line-height: var(--lh-title); }
+.meta { font-size: var(--fs-meta); color: var(--ink-2); }      /* 元信息＝13px + ink-2（6.58:1），不用 ink-3 */
+.muted { color: var(--ink-2); }
+.time, .dur, .metric, .tick, .num { font-family: var(--f-num); font-variant-numeric: tabular-nums; }
+.metric-lg { font-family: var(--f-num); font-variant-numeric: tabular-nums; font-size: var(--fs-num-lg); line-height: 1; }
+
+/* 卡片用细描边和留白，投影留给浮层 */
+.surface { background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-card); }
+.hairline-b { border-bottom: 1px solid var(--hairline); }
+.card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--r-card);
+  padding: var(--pad-card);
+}
+.pop { box-shadow: var(--sh-pop); border-radius: var(--r-sheet); }
+
+/* 账本网格（§4.4）：只有比例轴铺时间格线。流水账是一行一件事，铺格线会让人以为时间被切成固定几块。 */
+.axis {
+  background-image: repeating-linear-gradient(to bottom, var(--grid) 0 1px, transparent 1px var(--hour));
+  background-size: 100% var(--hour);
+}
+
+/* 空隙＝可计划时间：斜纹只是第一层，必须再叠「空隙 Nmin」文字 + 虚线边（§4.2） */
+.gap-block {
+  border: 1px dashed var(--gap-line);
+  border-radius: var(--r-block);
+  background-image: repeating-linear-gradient(135deg, var(--gap-line) 0 1px, transparent 1px 8px);
+  background-color: color-mix(in srgb, var(--bg) 55%, transparent);
+}
+
+/* 时间块：左边线 3px 是主编码（蓝墨＝计划、棕朱＝实录），底色半透明让网格透出 */
+.block {
+  position: absolute;
+  inset-inline: 0;
+  border-radius: var(--r-block);
+  border: 1px solid var(--border);
+  border-left: var(--block-bar) solid var(--plan);
+  background: color-mix(in srgb, var(--surface) 92%, transparent);
+  padding: var(--sp-1) var(--sp-2);
+  overflow: hidden;
+  min-height: var(--grid-slot);
+}
+.block--plan { border-left-color: var(--plan); background: var(--plan-soft); }
+/* 日常与临时事务以前同为蓝色，用户 11-25：「日常事情和普通事情颜色区分」 */
+.block--routine { border-left-color: var(--routine); background: var(--routine-soft); }
+.block--actual { border-left-color: var(--actual); background: color-mix(in srgb, var(--actual) 7%, var(--surface) 92%); }
+.block--baseline { border-left-color: var(--baseline); background: var(--baseline-fill); cursor: default; }
+.block--unplanned { border-left-color: var(--b-unplanned); border-style: dashed; }
+.block--timing { animation: breathe 1s ease-in-out infinite; }
+.block--title { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 短块靠扩展可点区达到 44px，不拉高视觉高度（§4.4） */
+.block::before { content: ''; position: absolute; inset-block: calc((100% - var(--tap)) / 2 * -1); inset-inline: 0; z-index: -1; }
+
+@keyframes breathe { 50% { background-color: color-mix(in srgb, var(--accent) 14%, var(--surface) 92%); } }
+
+/* 按钮与 chip（§6.2：动词 + 结果） */
+.btn, .btn-lg, .chip, .chip-lg {
+  display: inline-flex; align-items: center; justify-content: center; gap: var(--sp-1);
+  border: 1px solid var(--border); border-radius: var(--r-chip);
+  padding: var(--sp-1) var(--sp-3); background: var(--surface); color: var(--ink-1);
+  min-height: var(--tap); font-size: var(--fs-meta); font-weight: 550; text-align: center;
+  overflow-wrap: anywhere;
+}
+.btn-lg, .chip-lg { font-family: var(--f-display); font-weight: 600; font-size: var(--fs-body); }
+.btn--primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+.btn--warn { border-color: var(--warn-ink); color: var(--warn-ink); }
+.btn > svg, .chip > svg { flex: none; }
+.btn--text { color: var(--accent); background: transparent; border-color: transparent; }
+.btn--done { color: var(--b-done-ink); border-color: var(--done-border); }
+.btn:not(:disabled):active, .chip:not(:disabled):active { filter: brightness(.94); }
+.chip, .chip-sm { min-height: 0; font-size: var(--fs-meta); padding: 2px var(--sp-2); }
+.chip[aria-pressed='true'] { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
+
+/* 七桶（§4.2 表，四背景 ≥4.5:1）：色块 + 图标 + 文字三重编码 */
+.bucket { display: flex; align-items: center; gap: var(--sp-2); }
+.bucket::before { content: ''; width: var(--sp-3); height: var(--sp-3); border-radius: var(--r-block); flex: none; }
+.bucket--done::before { background: var(--b-done); }        .bucket--done { color: var(--b-done-ink); }
+.bucket--over::before { background: var(--b-over); }        .bucket--over { color: var(--b-over-ink); }
+.bucket--early::before { background: var(--b-early); }      .bucket--early { color: var(--b-early-ink); }
+.bucket--partial::before { background: var(--b-over); }      .bucket--partial { color: var(--notice-ink); }
+.bucket--defer::before { background: var(--b-defer); }      .bucket--defer { color: var(--b-defer-ink); }
+.bucket--miss::before { background: var(--b-miss); }        .bucket--miss { color: var(--b-miss-ink); }
+.bucket--unknown::before { background: var(--b-unknown); }  .bucket--unknown { color: var(--b-unknown-ink); }
+.bucket--unplanned::before { background: var(--b-unplanned); } .bucket--unplanned { color: var(--b-unplanned-ink); }
+/* 顺延与未确认只差 1.13，禁止纯靠色区分：这两条强制虚线/箭头字形 */
+.bucket--defer::before { border-radius: 50%; box-shadow: inset 0 0 0 2px var(--b-defer); background: transparent; }
+.bucket--unknown::before { border-radius: 50%; border: 1px dashed var(--b-unknown); background: transparent; }
+
+.row { display: flex; align-items: center; gap: var(--sp-2); }
+.col { display: flex; flex-direction: column; gap: var(--sp-2); }
+.spread { justify-content: space-between; }
+.wrap { flex-wrap: wrap; }
+.grow { flex: 1 1 auto; min-width: 0; }
+.stack > * + * { margin-top: var(--sp-2); }
+.skeleton { background: color-mix(in srgb, var(--border) 45%, transparent); border-radius: var(--r-block); animation: fade 1.2s ease-in-out infinite; }
+@keyframes fade { 50% { opacity: 0.55; } }
+@media (prefers-reduced-motion: reduce) {
+  .block--timing, .skeleton { animation: none; }
+  * { transition-duration: 0ms !important; }
+}
