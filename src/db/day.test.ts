@@ -6,10 +6,10 @@ import { addDays, dayKeyFor, parseHM, toHM } from '../core/date';
 import { DEMO_TODAY } from './demo';
 import {
   cancelInstance, commitQuickLog, dayView, demoteSlot, dropTask, editLog, exactPlannedTask, fillGap, nameSlot, plannedTaskChoices, promoteSlot, purgeSlot, quickDraft, quickLogTiming,
-  nextScheduledBlock, recordListLog, shiftSlotToDate, startTimer, stepSlot, stopTimer, timerState,
+  nextScheduledBlock, overduePlanChecks, recordListLog, shiftSlotToDate, startTimer, stepSlot, stopTimer, timerState,
 } from './day';
 import { all, asSlot, get, put, settingSet } from './db';
-import { openLoops, previewDay, recentMissCounts, reportItems, ruleOutcome, settleDay } from './diff';
+import { confirmDay, openLoops, pendingRulings, previewDay, recentMissCounts, reportItems, rolloverYesterday, ruleOutcome, settleDay } from './diff';
 import { createTask, planNewTask, planTask, setPlanPriority } from './task';
 import { seedFresh } from './testutil';
 import { parseRoutineNL } from './routine';
@@ -20,6 +20,66 @@ const TOMORROW = addDays(DEMO_TODAY, 1);
 beforeAll(async () => { await seedFresh(); });
 
 const kindOf = (v: Awaited<ReturnType<typeof dayView>>, kind: string) => v.blocks.filter(b => b.kind === kind);
+
+it('结账把明确没做与没做完的任务续排到次日，并保留原结果和实录', async () => {
+  const day = '2028-01-10', next = addDays(day, 1);
+  const partial = (await planNewTask({ title: '改研究摘要' }, day, { start_time: '10:00', end_time: '11:00', priority: 'must' })).slot!;
+  const missed = (await planNewTask({ title: '核对下季度预算' }, day)).slot!;
+  const unknown = (await planNewTask({ title: '整理书架' }, day)).slot!;
+  const excluded = (await planNewTask({ title: '作废的统计' }, day)).slot!;
+  const done = (await planNewTask({ title: '打印申报材料' }, day)).slot!;
+  const scheduled = (await planNewTask({ title: '确认签字页' }, day)).slot!;
+  const existing = (await planTask(scheduled.task_id!, next, { start_time: '14:00', end_time: '15:00' })).slot!;
+  const duplicate = (await planTask(partial.task_id!, day, { start_time: '14:00', end_time: '15:00' })).slot!;
+  const recording = await commitQuickLog({ date: day, text: '对初稿的现场录音', task_id: null,
+    start_min: 600, end_min: 625, minutes: 25 });
+  for (const [slot, state] of [[partial, 'partial'], [missed, 'missed'], [excluded, 'excluded'],
+    [done, 'done'], [scheduled, 'missed'], [duplicate, 'partial']] as const) {
+    await ruleOutcome({ plan_slot_id: slot.id, task_id: slot.task_id, date: day, state });
+  }
+  const [first, second] = await Promise.all([confirmDay(day, day), confirmDay(day, day)]);
+  const carry = first.rollover ?? second.rollover;
+  expect(carry).toMatchObject({ date: next, count: 2 });
+  expect([first, second].filter(result => !!result.rollover)).toHaveLength(1);
+  expect(await get('task', partial.task_id!)).toMatchObject({ shift_count: 1 });
+  const target = await dayView(next, next);
+  expect(target.list_rows.map(row => row.slot.task_id).sort()).toEqual([partial.task_id, missed.task_id].sort());
+  const continuation = target.list_rows.find(row => row.slot.task_id === partial.task_id)!;
+  expect(continuation.slot).toMatchObject({ priority: 'must', start_time: null, end_time: null });
+  expect(kindOf(target, 'plan').some(block => block.id === existing.id)).toBe(true);
+  expect((await openLoops(next, 200)).some(row => row.slot_id === missed.id)).toBe(false);
+
+  const archived = await previewDay(day);
+  expect(archived.items.find(row => row.plan_slot_id === partial.id))
+    .toMatchObject({ bucket: 'partial', shifted_to: next, actual_min: 25, log_ids: [recording.log.id] });
+  expect(archived.items.find(row => row.plan_slot_id === missed.id)).toMatchObject({ bucket: 'missed', shifted_to: next });
+  expect(archived.items.find(row => row.plan_slot_id === unknown.id)).toMatchObject({ bucket: 'unknown' });
+  expect(archived.items.find(row => row.plan_slot_id === done.id)?.shifted_to).toBeUndefined();
+  expect(archived.items.find(row => row.plan_slot_id === excluded.id)?.shifted_to).toBeUndefined();
+  expect(reportItems((await get('diff_report', day))!).items.find(row => row.plan_slot_id === duplicate.id)?.shifted_to).toBe(next);
+
+  await carry!.revert();
+  expect((await dayView(next, next)).list_rows).toEqual([]);
+  expect(await get('task', partial.task_id!)).toMatchObject({ shift_count: 0 });
+  expect((await get('diff_report', day))?.confirmed_at).toBe(first.report.confirmed_at);
+  expect((await confirmDay(day, next)).rollover).toBeUndefined();
+});
+
+it('已有的昨日账只补一次，目标日已结账时保留历史结果', async () => {
+  const day = '2028-01-20', next = addDays(day, 1);
+  const slot = (await planNewTask({ title: '旧版账本里留下的注册事项' }, day)).slot!;
+  await ruleOutcome({ plan_slot_id: slot.id, task_id: slot.task_id, date: day, state: 'missed' });
+  await settleDay(day, { confirm: true });
+  expect(await rolloverYesterday(next)).toMatchObject({ date: next, count: 1 });
+  expect(await rolloverYesterday(next)).toBeUndefined();
+  const closed = '2028-02-10', tomorrow = addDays(closed, 1);
+  const lateSlot = (await planNewTask({ title: '补交核验表' }, closed)).slot!;
+  await ruleOutcome({ plan_slot_id: lateSlot.id, task_id: lateSlot.task_id, date: closed, state: 'partial' });
+  await settleDay(tomorrow, { confirm: true });
+  expect((await confirmDay(closed, closed)).rollover).toBeUndefined();
+  expect((await get('plan_slot', lateSlot.id))?.shifted_to_date).toBeUndefined();
+  expect((await previewDay(closed)).items.find(row => row.plan_slot_id === lateSlot.id)?.bucket).toBe('partial');
+});
 
 it('重要度随单次排期保存，顺延保留，修改可撤销，结账后锁定', async () => {
   const date = '2027-08-01';
@@ -53,6 +113,33 @@ it('反复没做按不同账本日计数，未确认不计，做成后清零', a
 });
 
 describe('dayView：底图 + 计划 + 实录拼成一条轴', () => {
+  it('逾时提醒区分开始点与结束点，跨零点按同一本账，并跳过已确认的事项', async () => {
+    const date = '2029-04-14';
+    const schedule = async (title: string, start_time: string | null, end_time: string | null = null) =>
+      (await planNewTask({ title }, date, { start_time, end_time })).slot!;
+    const anchor = await schedule('确认发货地址', '23:30');
+    const crossing = await schedule('整理会议记录', '23:45', '00:30');
+    const later = await schedule('检查运行日志', '01:00');
+    const done = await schedule('提交审核材料', '22:00', '22:30');
+    const freely = await schedule('查阅盖章要求', null);
+    const fixtureIds = [anchor.id, crossing.id, later.id, done.id, freely.id];
+    await ruleOutcome({ plan_slot_id: done.id, date, task_id: done.task_id, state: 'done' });
+    const beforeEnd = new Date(2029, 3, 15, 0, 29);
+    const view = await dayView(date, date, beforeEnd);
+    const ids = (day: typeof view, clock: Date) => overduePlanChecks(day, clock).map(row => row.slot.id).filter(id => fixtureIds.includes(id));
+    expect(ids(view, beforeEnd)).toEqual([anchor.id]);
+    expect(ids(view, new Date(2029, 3, 15, 0, 30))).toEqual([crossing.id, anchor.id]);
+    expect(ids(view, new Date(2029, 3, 15, 1, 0))).toEqual([later.id, crossing.id, anchor.id]);
+    expect(overduePlanChecks(view, new Date(2029, 3, 15, 4, 0))).toEqual([]);
+
+    await ruleOutcome({ plan_slot_id: crossing.id, date, task_id: crossing.task_id, state: 'partial' });
+    const updated = await dayView(date, date, beforeEnd);
+    expect(ids(updated, new Date(2029, 3, 15, 0, 30))).toEqual([anchor.id]);
+    expect(pendingRulings(await previewDay(date), { includeInferredMisses: true }).flatMap(item =>
+      item.plan_slot_id && fixtureIds.includes(item.plan_slot_id) ? [item.plan_slot_id] : []).sort())
+      .toEqual([anchor.id, freely.id, later.id].sort());
+  });
+
   it('今天还没开始的自主日常保留在接下来，未记录时直到结账才自动判没做', async () => {
     const date = '2027-10-03';
     const evening = parseRoutineNL('每天 19:00 健身 60 分钟', date).draft!;

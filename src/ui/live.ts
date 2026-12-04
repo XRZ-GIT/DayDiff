@@ -55,6 +55,23 @@ export async function runAction<T>(fn: () => Promise<T>): Promise<T> {
   return out;
 }
 
+export function useMinuteClock(): Date {
+  const minute = () => Math.floor(Date.now() / 60_000);
+  const [tick, setTick] = useState(minute);
+  useEffect(() => {
+    const refresh = () => setTick(minute());
+    const timer = window.setInterval(refresh, 15_000);
+    window.addEventListener('focus', refresh);
+    document.addEventListener('visibilitychange', refresh);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('focus', refresh);
+      document.removeEventListener('visibilitychange', refresh);
+    };
+  }, []);
+  return new Date(tick * 60_000);
+}
+
 /**
  * 账本翻页是自己会发生的：页面开着跨过日切点时喊一声，顶栏日期、今日页、对账默认日才不会停在旧那本。
  * `read` 由调用方给（避开 ui→db 的环），30 秒一次足够——它要纠正的是一句「明天」，不是分钟。

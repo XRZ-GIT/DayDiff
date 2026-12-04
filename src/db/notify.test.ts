@@ -8,7 +8,7 @@ import { DEMO_TODAY, seedDemo } from './demo';
 import { settleDay } from './diff';
 import { runWindow, windowFor } from './insight';
 import {
-  ackReminder, ensureReminders, listFires, openReminders, reminderCtxFor, scanReminders, silenceReminder, topBar, wakeReminder,
+  ackReminder, deferPlanCheck, deferredPlanChecks, ensureReminders, listFires, openReminders, reminderCtxFor, scanReminders, silenceReminder, topBar, wakeReminder,
 } from './notify';
 
 const kb = JSON.parse(readFileSync(new URL('../../docs/kb/dist/kb.json', import.meta.url), 'utf8')) as KbJson;
@@ -79,11 +79,11 @@ describe('凑输入', () => {
 });
 
 describe('按时刻发（PRD §4.6）', () => {
-  it('早上 08:00 只提快开始的日常，晚上才有「该开始了」和催结账', async () => {
+  it('早上不催结账，夜间结束的计划不重复发开始提醒', async () => {
     const morning = await scanReminders(DEMO_TODAY, '08:00');
     expect(morning.items.filter(i => i.kind === 'day_close')).toHaveLength(0);
     const night = await scanReminders(DEMO_TODAY, '21:45');
-    expect(night.items.filter(i => i.kind === 'plan_start').length).toBeGreaterThan(0);
+    expect(night.items.filter(i => i.kind === 'plan_start')).toHaveLength(0);
     expect(night.items.some(i => i.kind === 'day_close' && i.text.includes('没对账'))).toBe(true);
   });
 
@@ -133,6 +133,24 @@ describe('幂等（reminder_fire 主键）', () => {
 });
 
 describe('逐条处置与整条静默（design §2）', () => {
+  it('留到结账只处置提醒，保留待判并支持撤销', async () => {
+    const { planNewTask } = await import('./task');
+    const date = '2029-04-16';
+    const slot = (await planNewTask({ title: '确认租赁协议' }, date, { start_time: '10:00', end_time: '16:00' })).slot!;
+    const id = 'plan_start:' + slot.id;
+    const start = async () => (await openReminders(date, '15:00')).some(item => item.rule_id === id);
+    expect(await start()).toBe(true);
+    const revert = await deferPlanCheck(date, slot.id);
+    const duplicate = await deferPlanCheck(date, slot.id);
+    await duplicate();
+    expect(await deferredPlanChecks(date)).toEqual(new Set([slot.id]));
+    expect(await get('outcome', slot.id)).toBeUndefined();
+    expect(await start()).toBe(false);
+    await revert();
+    expect(await deferredPlanChecks(date)).toEqual(new Set());
+    expect(await start()).toBe(true);
+  });
+
   it('ack 只关掉那一条，其余按优先级顶上', async () => {
     const r = await scanReminders(DEMO_TODAY, '21:45');
     expect(r.items.length).toBeGreaterThan(1);
@@ -147,11 +165,11 @@ describe('逐条处置与整条静默（design §2）', () => {
 
   it('silence 之后该规则一条不发，wake 之后恢复', async () => {
     await silenceReminder('plan_start');
-    const off = await scanReminders(DEMO_TODAY, '21:45');
+    const off = await scanReminders(DEMO_TODAY, '20:10');
     expect(off.items.filter(i => i.kind === 'plan_start')).toHaveLength(0);
     expect(off.skipped).toContainEqual({ kind: 'plan_start', why: 'off' });
     await wakeReminder('plan_start');
-    expect((await scanReminders(DEMO_TODAY, '21:45')).items.some(i => i.kind === 'plan_start')).toBe(true);
+    expect((await scanReminders(DEMO_TODAY, '20:10')).items.some(i => i.kind === 'plan_start')).toBe(true);
   });
 
   it('日预算改小后超出的折成摘要，不是悄悄丢掉', async () => {

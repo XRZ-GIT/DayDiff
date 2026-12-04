@@ -200,7 +200,7 @@ export async function loadReportFocus(start: string, end: string, book: string, 
   const risks: ReportRisk[] = [];
   for (const [id, slotsForTask] of family) {
     const task = taskMap.get(id);
-    if (task && ['done', 'dropped', 'someday'].includes(task.state)) continue;
+    if (task?.deadline_completed_on || task && ['done', 'dropped', 'someday'].includes(task.state)) continue;
     const ordered = [...slotsForTask].sort((a, b) => b.date.localeCompare(a.date) || b.updated_at.localeCompare(a.updated_at));
     const bucketOf = (slot: PlanSlotRow): Bucket => explicit.get(slot.id) ?? snapshots.get(slot.id)?.bucket ?? 'unknown';
     const pending = ordered.filter(slot => !slot.shifted_to_date && !forwarded.has(slot.id) && bucketOf(slot) !== 'shifted' && !terminal(bucketOf(slot)));

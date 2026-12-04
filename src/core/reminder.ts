@@ -1,7 +1,7 @@
 // M6 事务提醒（PRD §4.6）：6 条规则的判据与文案，纯函数，不碰库。
 // 落库与幂等在 src/db/notify.ts；提醒中心是站内唯一真相源（design P5：不做红点、不做「全部已读」）。
 import type { IsoDate, TaskState } from '../types';
-import { diffDays, parseHM } from './date';
+import { diffDays, offsetOfMinute, parseHM, spanOf } from './date';
 import { ACTIONS, JARGON } from './detect';
 
 export const REMINDER_CAP_DEFAULT = 8;
@@ -89,6 +89,7 @@ export interface ReminderSlot {
   /** 该计划块已经有没有对应实录（有就不该再说「该开始了」） */
   has_log: boolean;
   done: boolean;
+  skip_start?: boolean;
   /** 具象度 <50 的催办要换成「先拆小」，文案由 softenForVague 出 */
   concreteness?: number;
 }
@@ -111,6 +112,7 @@ export interface ReminderCtx {
   date: IsoDate;
   /** 当前时刻（HH:MM）。日切前几分钟归前一天，由调用方用 dayKeyFor 折算后传进来 */
   now: string;
+  cut_hour?: number;
   settings?: Partial<ReminderSettings>;
   instances?: ReminderInstance[];
   slots?: ReminderSlot[];
@@ -209,15 +211,16 @@ const toAt = (m: number | null) => (m == null ? null : String(Math.floor(m / 60)
 
 function planStart(ctx: ReminderCtx, s: ReminderSettings, off: Set<string>, out: ReminderDraft[], skip: ReminderResult['skipped']) {
   if (off.has('plan_start')) { skip.push({ kind: 'plan_start', why: 'off' }); return; }
-  const now = mins(ctx.now)!;
+  if (ctx.report?.confirmed_at) return;
+  const cut = ctx.cut_hour ?? 4;
+  const now = offsetOfMinute(mins(ctx.now)!, cut);
   for (const sl of ctx.slots ?? []) {
-    if (sl.has_log || sl.done || sl.state === 'dropped') continue;
-    const start = mins(sl.start_time);
-    // 清单轨（连钟点都没有）没有「该开始了」这一说；anchor 有钟点，14:00 的会到点就该催
-    if (start == null || sl.planned_mode === 'list') continue;
-    if (now - start < s.start_late_min) continue;
+    if (sl.has_log || sl.done || sl.skip_start || sl.state === 'dropped') continue;
+    if (!sl.start_time || !sl.end_time || sl.planned_mode !== 'timed') continue;
+    const span = spanOf({ start_time: sl.start_time, end_time: sl.end_time }, cut);
+    if (now - span.start < s.start_late_min || now >= span.end) continue;
     out.push(ruleDraft('plan_start', {
-      at: toAt(start + s.start_late_min),
+      at: toAt((mins(sl.start_time)! + s.start_late_min) % 1440),
       text: '该做「' + trim(sl.title, MAX_TEXT - 8) + '」了',
       actions: ['timer.one', 'task.tomorrow'],
       task_id: sl.task_id, plan_slot_id: sl.id,

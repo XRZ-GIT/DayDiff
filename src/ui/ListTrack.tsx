@@ -3,16 +3,17 @@
  * 后者在这里排不成一块——它没有区间。行首把 14:00 写出来就够了，
  * 会开多久是散会之后才知道的事，所以主行只给「记多久」，不给「预计几分钟」。
  */
-import { useState } from 'react';
-import { CalendarPlus, Check, MoreHorizontal, Trash2 } from 'lucide-react';
+import { Fragment, useState } from 'react';
+import { CalendarPlus, Check, ChevronDown, Trash2 } from 'lucide-react';
 import type { ListRow } from '../db/day';
 import { pinSlot, purgeSlot, recordListLog, shiftSlotToDate, todayLedger, validManualLogMinutes } from '../db/day';
 import { addDays, dayWord, formatDuration, parseHM } from '../core/date';
-import { bucketClass, bucketLabel } from './TimeAxis';
+import { executionGroup, isPlanDone, priorityRank } from '../core/plan';
+import { bucketClass, bucketLabel, StateMark } from './TimeAxis';
 import { DescEdit, editDesc, rule } from './JudgeCard';
 import { runAction } from './live';
 import { toast, undoable } from './toast';
-import { EditMustReminder, EditPlanPriority, MissMark, PriorityMark, priorityRank } from './PlanPriority';
+import { EditMustReminder, EditPlanPriority, MissMark, PriorityMark, ShiftMark } from './PlanPriority';
 
 const QUICK_MIN = [15, 30, 45, 60, 90];
 
@@ -21,13 +22,20 @@ export interface ListTrackProps {
   date: string;
   settled: boolean;
   misses: ReadonlyMap<string, number>;
+  completedLast?: boolean;
   onPromote: (row: ListRow) => void;
 }
 
-const DONE = ['done', 'overrun', 'early'];
+function compareRows(a: ListRow, b: ListRow, completedLast: boolean): number {
+  const priority = priorityRank(a.slot) - priorityRank(b.slot);
+  if (!completedLast) return priority;
+  const group = executionGroup(a.item?.bucket) - executionGroup(b.item?.bucket);
+  return group || priority || (b.task?.shift_count ?? 0) - (a.task?.shift_count ?? 0);
+}
 
-export function ListTrack({ rows, date, settled, misses, onPromote }: ListTrackProps) {
+export function ListTrack({ rows, date, settled, misses, completedLast = false, onPromote }: ListTrackProps) {
   const [open, setOpen] = useState<string | null>(null);
+  const [panel, setPanel] = useState<'time' | 'settings' | null>(null);
   const [custom, setCustom] = useState('');
   const [saving, setSaving] = useState(false);
   if (!rows.length) return null;
@@ -53,113 +61,132 @@ export function ListTrack({ rows, date, settled, misses, onPromote }: ListTrackP
     }
   };
 
+  const nextDate = addDays(date, 1);
+  const nextWord = dayWord(nextDate, book);
+  const canOpen = !future || canEdit;
+  const orderedRows = [...rows].sort((a, b) => compareRows(a, b, completedLast));
+  const completedStart = completedLast && !future ? orderedRows.findIndex(row => isPlanDone(row.item?.bucket)) : -1;
   return (
-    <>
-      <ul className="track card">
-        {[...rows].sort((a, b) => priorityRank(a.slot) - priorityRank(b.slot)).map(r => {
+      <ul className="track">
+        {orderedRows.map((r, index) => {
           const pinned = r.slot.start_time != null;
           const openRow = open === r.slot.id;
           const title = r.task?.title ?? '没绑事务的时段';
-          const done = !!r.item && DONE.includes(r.item.bucket);
+          const state = r.item?.bucket ?? 'unknown';
+          const done = isPlanDone(state);
+          const judged = state !== 'unknown';
           const missed = done ? 0 : misses.get(r.slot.task_id ?? '') ?? 0;
+          const shifts = done ? 0 : r.task?.shift_count ?? 0;
           const entry = { plan_slot_id: r.slot.id, task_id: r.slot.task_id };
-          return (
-            <li key={r.slot.id} id={'plan-' + r.slot.id} tabIndex={-1} className="track__item" data-priority={r.slot.priority}>
-              <div className="track__row row">
-                <span className="grow col gap0">
-                  <span className="block--title task-title">{title}</span>
-                  <span className="meta">
-                    {pinned ? r.slot.start_time + ' 起 · 没定多久' : r.slot.minutes ? formatDuration(r.slot.minutes) : '没写时长，也不用写'}
-                  </span>
-                  {(priorityRank(r.slot) < 2 || missed >= 2) && <span className="row wrap gap8">
-                    <PriorityMark priority={r.slot.priority} />
+          const detailsId = 'plan-details-' + r.slot.id;
+          const markDone = () => {
+            if (openRow) setOpen(null);
+            void rule(entry, date, 'done');
+          };
+          return <Fragment key={r.slot.id}>
+            {index === completedStart && <li className="track__completed meta" role="presentation">已完成 {orderedRows.length - completedStart} 件</li>}
+            <li id={'plan-' + r.slot.id} tabIndex={-1} className="track__item card" data-done={done || undefined}>
+              <div className="track__row">
+                <div className="track__summary">
+                  {canOpen ? <button className="track__title task-title" type="button" aria-expanded={openRow}
+                    aria-controls={openRow ? detailsId : undefined}
+                    onClick={() => { setCustom(''); setPanel(null); setOpen(openRow ? null : r.slot.id); }}>
+                    <strong>{title}</strong><ChevronDown size={15} aria-hidden="true" className={openRow ? 'rot' : undefined} />
+                  </button> : <strong className="task-title">{title}</strong>}
+                  {(pinned || !!r.slot.minutes || !!r.item?.actual_min || r.slot.shifted_from_id) && <div className="track__meta meta">
+                    {[
+                      pinned ? r.slot.start_time + ' 起' : null,
+                      r.slot.minutes ? '计划 ' + formatDuration(r.slot.minutes) : null,
+                      r.item?.actual_min ? '实录 ' + formatDuration(r.item.actual_min) : null,
+                      r.slot.shifted_from_id && shifts < 2 && !done ? '由前次顺延' : null,
+                    ].filter(Boolean).join(' · ')}
+                  </div>}
+                  <div className="track__marks row wrap">
+                    {!future && !judged && <span className={'chip chip-sm track__status ' + bucketClass(state)}>{bucketLabel(state)}</span>}
+                    {!done && <PriorityMark priority={r.slot.priority} />}
+                    <ShiftMark count={shifts} />
                     <MissMark count={missed} />
-                  </span>}
-                </span>
-              </div>
-              <div className="track__actions row wrap gap8">
-                {!future && (done
-                  ? <span className={'chip chip-sm ' + bucketClass(r.item!.bucket)}><Check size={14} aria-hidden="true" />{bucketLabel(r.item!.bucket)}</span>
-                  : <button className="btn btn--sm" type="button" onClick={() => void rule(entry, date, 'done')}><Check size={15} aria-hidden="true" />做了</button>)}
-                {!future && r.item && !done && r.item.bucket !== 'unknown' && <span className={'chip chip-sm ' + bucketClass(r.item.bucket)}>{bucketLabel(r.item.bucket)}</span>}
-                {!settled && <DescEdit value={title} onSave={text => editDesc({ task_id: r.task?.id, slot_id: r.slot.id }, text)} />}
-                {(!future || canEdit) && <button className="btn btn--sm btn--quiet" type="button" aria-expanded={openRow}
-                  onClick={() => { setCustom(''); setOpen(openRow ? null : r.slot.id); }}>
-                  <MoreHorizontal size={15} aria-hidden="true" />{openRow ? '收起' : future ? '更多动作' : '记多久或改判'}
-                </button>}
+                  </div>
+                </div>
+                {!future && (judged
+                  ? <span className={'btn track__result ' + (done ? 'btn--done' : 'track__status ' + bucketClass(state))} role="status">
+                    <StateMark bucket={state} />{bucketLabel(state)}
+                  </span>
+                  : <button className="btn btn--quiet track__result" type="button" onClick={markDone}>
+                    <Check size={13} aria-hidden="true" />做了
+                  </button>)}
               </div>
               {openRow && (
-                <div className="track__edit col gap8">
-                  {!future && <div className="row wrap gap8">
-                    {QUICK_MIN.map(m => (
-                      <button key={m} className="btn btn--sm" type="button" disabled={saving} onClick={() => void logIt(r, m)}>{m} 分钟</button>
-                    ))}
-                    <input
-                      className="input num track__custom"
-                      inputMode="numeric"
-                      aria-label="实际花了多少分钟"
-                      placeholder="手动"
-                      value={custom}
-                      aria-invalid={!!custom && !validCustom}
-                      onChange={e => setCustom(e.target.value)}
-                    />
-                    <button className="btn btn--sm" type="button" disabled={saving || !validCustom} onClick={() => void logIt(r, customMinutes)}>记下</button>
-                  </div>}
-                  {!future && custom && !validCustom && <p className="meta warn-line" role="status">请输入 1 至 1440 分钟。</p>}
-                  <div className="row wrap gap8">
-                    {canEdit && <EditPlanPriority slot={r.slot} />}
-                    {canEdit && <EditMustReminder slot={r.slot} />}
-                    {canEdit && <label className="field field--sm">
-                      <span className="field__label">几点开始</span>
-                      <input
-                        className="input num" type="time" value={r.slot.start_time ?? ''}
-                        onChange={async e => {
-                          const v = e.target.value;
-                          const undo = await runAction(() => pinSlot(r.slot.id, v ? parseHM(v) : null));
-                          if (undo) await undoable(v ? '已钉在 ' + v + '，没定多久' : '已改回不定时段', undo);
-                        }}
-                      />
-                    </label>}
-                    {!future && <button className="btn btn--sm btn--quiet" type="button" aria-pressed={r.item?.bucket === 'partial'}
-                      onClick={() => void rule(entry, date, 'partial')}>没做完</button>}
-                    {!future && <button className="btn btn--sm btn--quiet" type="button" onClick={() => void rule(entry, date, 'missed')}>没做</button>}
-                    {!future && <button className="btn btn--sm btn--quiet" type="button" onClick={() => void rule(entry, date, 'excluded')}>这次不算</button>}
-                    {canEdit && !pinned && (
-                      <button className="btn btn--sm btn--quiet" type="button" onClick={() => { setOpen(null); onPromote(r); }}>
-                        <CalendarPlus size={13} aria-hidden="true" />给它一段时间
-                      </button>
-                    )}
-                    {canEdit && <button
-                      className="btn btn--sm btn--quiet" type="button"
-                      onClick={async () => {
-                        const sh = await runAction(() => shiftSlotToDate(r.slot.id, addDays(date, 1)));
-                        setOpen(null);
-                        if (sh) await undoable('已顺延到' + dayWord(addDays(date, 1), todayLedger()), sh.revert);
-                        else toast('这条排期无法顺延，请查看目标日的计划。');
-                      }}
-                    >
-                      顺延到{dayWord(addDays(date, 1), todayLedger())}
+                <div className="track__edit" id={detailsId}>
+                  <div className="row wrap track__links">
+                    {!future && judged && !done && <button className="btn btn--sm btn--quiet" type="button" onClick={markDone}>做了</button>}
+                    {!future && <button className="btn btn--sm btn--text" type="button" aria-expanded={panel === 'time'}
+                      aria-controls={panel === 'time' ? detailsId + '-time' : undefined} onClick={() => setPanel(panel === 'time' ? null : 'time')}>
+                      记用时<ChevronDown size={13} aria-hidden="true" className={panel === 'time' ? 'rot' : undefined} />
                     </button>}
-                    {canEdit && <button
-                      className="btn btn--sm btn--danger" type="button"
-                      onClick={async () => {
-                        const del = await runAction(() => purgeSlot(r.slot.id));
-                        setOpen(null);
-                        if (del) await undoable('已删掉这条计划', del.revert);
-                        else toast('这条计划已结账或已删除');
-                      }}
-                    >
-                      <Trash2 size={13} aria-hidden="true" />删掉
+                    {!settled && <button className="btn btn--sm btn--text" type="button" aria-expanded={panel === 'settings'}
+                      aria-controls={panel === 'settings' ? detailsId + '-settings' : undefined} onClick={() => setPanel(panel === 'settings' ? null : 'settings')}>
+                      编辑描述和排期<ChevronDown size={13} aria-hidden="true" className={panel === 'settings' ? 'rot' : undefined} />
                     </button>}
                   </div>
+                  {!future && panel === 'time' && <div className="track__group" id={detailsId + '-time'}>
+                      <div className="track__presets" role="group" aria-label="快捷记录实际用时">
+                        {QUICK_MIN.map(m => (
+                          <button key={m} className="btn btn--sm" type="button" disabled={saving} aria-label={m + ' 分钟'}
+                            onClick={() => void logIt(r, m)}>{m} 分</button>
+                        ))}
+                      </div>
+                      <form className="track__log row" onSubmit={event => {
+                        event.preventDefault();
+                        if (validCustom) void logIt(r, customMinutes);
+                      }}>
+                        <input className="input num track__custom" inputMode="numeric" aria-label="实际花了多少分钟"
+                          placeholder="其他分钟" value={custom} aria-invalid={!!custom && !validCustom}
+                          onChange={e => setCustom(e.target.value)} />
+                        <button className="btn btn--sm" type="submit" disabled={saving || !validCustom}>记下</button>
+                      </form>
+                      {custom && !validCustom && <p className="meta warn-line" role="status">请输入 1 至 1440 分钟。</p>}
+                  </div>}
+                  {!settled && panel === 'settings' && <div className="track__group track__settings" id={detailsId + '-settings'}>
+                      <div><DescEdit value={title} onSave={text => editDesc({ task_id: r.task?.id, slot_id: r.slot.id }, text)} /></div>
+                      {canEdit && <div className="row wrap gap8 track__fields">
+                        <EditPlanPriority slot={r.slot} />
+                        <EditMustReminder slot={r.slot} />
+                        <label className="field field--sm">
+                          <span className="field__label">几点开始</span>
+                          <input
+                            className="input num" type="time" value={r.slot.start_time ?? ''}
+                            onChange={async e => {
+                              const value = e.target.value;
+                              const undo = await runAction(() => pinSlot(r.slot.id, value ? parseHM(value) : null));
+                              if (undo) await undoable(value ? '已钉在 ' + value + '，没定多久' : '已改回不定时段', undo);
+                            }}
+                          />
+                        </label>
+                      </div>}
+                      {canEdit && <div className="row wrap gap8">
+                        {!pinned && <button className="btn btn--sm btn--quiet" type="button" onClick={() => { setOpen(null); onPromote(r); }}>
+                          <CalendarPlus size={13} aria-hidden="true" />给它一段时间
+                        </button>}
+                        <button className="btn btn--sm btn--quiet" type="button" onClick={async () => {
+                          const shift = await runAction(() => shiftSlotToDate(r.slot.id, nextDate));
+                          setOpen(null);
+                          if (shift) await undoable('已顺延到' + nextWord, shift.revert);
+                          else toast('这条排期无法顺延，请查看目标日的计划。');
+                        }}>顺延到{nextWord}</button>
+                        <button className="btn btn--sm btn--text track__delete" type="button" onClick={async () => {
+                          const deleted = await runAction(() => purgeSlot(r.slot.id));
+                          setOpen(null);
+                          if (deleted) await undoable('已删掉这条计划', deleted.revert);
+                          else toast('这条计划已结账或已删除');
+                        }}><Trash2 size={13} aria-hidden="true" />删掉</button>
+                      </div>}
+                  </div>}
                 </div>
               )}
             </li>
-          );
+          </Fragment>;
         })}
       </ul>
-    </>
   );
 }
-
-/** 空态下今日页自己给文案，这里不再摆一个入口（避免同一页两个「排一件」） */

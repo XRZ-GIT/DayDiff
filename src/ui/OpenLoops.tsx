@@ -14,6 +14,7 @@ import { Section } from './bits';
 import { invalidate, runAction, useLive } from './live';
 import { toast, undoable } from './toast';
 import { rule } from './JudgeCard';
+import { reviewActionLink } from './route';
 import { MissMark } from './PlanPriority';
 
 export interface OpenLoopsProps {
@@ -47,9 +48,9 @@ export function OpenLoops({ book, misses, scheduleDate, onPlace, onSplit }: Open
     await undoable('已挪到' + word + '，' + dayWord(it.date!, book) + '那格留着算欠过', r.revert);
   };
 
-  const judge = async (it: LoopItem, state: 'done' | 'excluded') => {
+  const markDone = async (it: LoopItem) => {
     if (!it.slot_id || !it.date) return;
-    await rule({ plan_slot_id: it.slot_id, task_id: it.task_id }, it.date, state);
+    await rule({ plan_slot_id: it.slot_id, task_id: it.task_id }, it.date, 'done');
     setOpen(null);
   };
 
@@ -90,8 +91,10 @@ export function OpenLoops({ book, misses, scheduleDate, onPlace, onSplit }: Open
             </div>
             {open === it.key && (
               <div className="row wrap gap8">
-                {it.slot_id && <button className="btn btn--sm btn--quiet" type="button" onClick={() => void judge(it, 'done')}>其实做了</button>}
-                {it.slot_id && <button className="btn btn--sm btn--quiet" type="button" onClick={() => void judge(it, 'excluded')}>这次不算</button>}
+                {it.slot_id && it.date && <>
+                  <button className="btn btn--sm btn--quiet" type="button" onClick={() => void markDone(it)}>其实做了</button>
+                  <a className="btn btn--sm btn--quiet" href={reviewActionLink('ask.unknown', it.date, it.slot_id) ?? undefined}>去对账</a>
+                </>}
                 {it.task_id && <button className="btn btn--sm btn--quiet" type="button" onClick={() => { setOpen(null); onSplit(it); }}>拆小再排</button>}
                 {it.task_id && <button className="btn btn--sm btn--danger" type="button" onClick={() => void giveUp(it)}>不做了</button>}
               </div>

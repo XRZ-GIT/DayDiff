@@ -3,8 +3,9 @@
  * 「这次不算」改分母而不是跳过——它进 excluded，不进任何一桶（analytics §3.0.1）。
  * 未结账的那天还能就地改这条**写的是什么**：名字记错了不该只能忍到明天。
  */
-import { useState } from 'react';
-import type { DiffItem } from '../types';
+import { useState, type ReactNode } from 'react';
+import type { Bucket, DiffItem } from '../types';
+import { isPlanDone } from '../core/plan';
 import { clearRuling, ruleOutcome } from '../db/diff';
 import { get, put } from '../db/db';
 import { editLog, nameSlot } from '../db/day';
@@ -103,33 +104,43 @@ export function DescEdit({ value, onSave }: { value: string; onSave: (t: string)
   );
 }
 
+export function JudgeActions({ bucket, disabled, onRule, children }: {
+  bucket?: Bucket;
+  disabled?: boolean;
+  onRule: (state: ManualResult) => void;
+  children?: ReactNode;
+}) {
+  return <>
+      <div className="judge__acts row wrap">
+        <button className="btn btn--sm judge__done" type="button" disabled={disabled} aria-pressed={isPlanDone(bucket)} onClick={() => onRule('done')}>
+          <Check size={14} aria-hidden="true" />做了
+        </button>
+        <button className="btn btn--sm judge__partial" type="button" disabled={disabled} aria-pressed={bucket === 'partial'} onClick={() => onRule('partial')}>
+          <Hourglass size={14} aria-hidden="true" />没做完
+        </button>
+        <button className="btn btn--sm judge__missed" type="button" disabled={disabled} aria-pressed={bucket === 'missed'} onClick={() => onRule('missed')}><X size={14} aria-hidden="true" />没做</button>
+      </div>
+      <div className="judge__acts row wrap">
+        <button className="btn btn--sm btn--quiet" type="button" disabled={disabled} aria-pressed={bucket === 'excluded'} onClick={() => onRule('excluded')} title="这件事不参与完成度统计">
+          <Minus size={14} aria-hidden="true" />这次不算
+        </button>
+        {children}
+      </div>
+  </>;
+}
+
 export function JudgeCard({ item, date, compact, settled }: JudgeCardProps) {
-  const why = item.reason ?? '';
-  const done = ['done', 'overrun', 'early'].includes(item.bucket);
-  const missed = item.bucket === 'missed';
   return (
     <div className="judge card">
       <div className="judge__row">
         <strong className="task-title">{item.title}</strong>
         <span className="judge__time meta num">{item.actual_min > 0 && '实录 ' + item.actual_min + 'm · '}{item.planned_min ? '计划 ' + item.planned_min + 'm' : '没写时长'}</span>
       </div>
-      <p className={'meta judge__why' + (compact ? ' clamp2' : '')}>{why || '这条计划没有能对上号的记录。'}</p>
+      <p className={'meta judge__why' + (compact ? ' clamp2' : '')}>{item.reason || '这条计划没有能对上号的记录。'}</p>
       {item.shifted_to && item.bucket !== 'shifted' && <p className="meta">已顺延到 {item.shifted_to}</p>}
-      <div className="judge__acts row wrap">
-        <button className="btn btn--sm judge__done" type="button" aria-pressed={done} onClick={() => void rule(item, date, 'done')}>
-          <Check size={14} aria-hidden="true" />做了
-        </button>
-        <button className="btn btn--sm judge__partial" type="button" aria-pressed={item.bucket === 'partial'} onClick={() => void rule(item, date, 'partial')}>
-          <Hourglass size={14} aria-hidden="true" />没做完
-        </button>
-        <button className="btn btn--sm judge__missed" type="button" aria-pressed={missed} onClick={() => void rule(item, date, 'missed')}><X size={14} aria-hidden="true" />没做</button>
-      </div>
-      <div className="judge__acts row wrap">
-        <button className="btn btn--sm btn--quiet" type="button" aria-pressed={item.bucket === 'excluded'} onClick={() => void rule(item, date, 'excluded')} title="这件事不参与完成度统计">
-          <Minus size={14} aria-hidden="true" />这次不算
-        </button>
+      <JudgeActions bucket={compact ? undefined : item.bucket} onRule={state => void rule(item, date, state)}>
         {!settled && <DescEdit value={item.title} onSave={t => editDesc(descOfItem(item), t)} />}
-      </div>
+      </JudgeActions>
     </div>
   );
 }

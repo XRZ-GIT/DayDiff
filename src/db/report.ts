@@ -11,7 +11,7 @@ import { s0Summary, type WindowStat } from '../core/detect';
 import { completionRate, isBaselineLog } from '../core/reconcile';
 import { addDays, addMonths, diffDays, isoFromParts, monthStart, parseHM, rangeDates, weekStart, weekdayOf } from '../core/date';
 import { median } from '../core/normalize';
-import { all, byIndex, get, getDb, put } from './db';
+import { all, byIndex, get, getDb, put, weekStartsOnMonday } from './db';
 import { materializeBucket, rangeReports, reportItems } from './diff';
 import { aspectLabels, ensureAnalysis, silenceDetector, windowData, windowFor, type WindowData } from './insight';
 import { periodScore, taskHistory, type ActivityRow, type DayActivity } from './reportActivity';
@@ -126,7 +126,7 @@ export interface TrendPoint { start: string; rate: number | null; days: number; 
 /** 趋势带几格由档决定：日看 7 天、周看 8 周、月看 6 个月、年看 3 年——再多就没有可比性了 */
 function seriesStarts(scope: Scope, cur: string): string[] {
   if (scope === 'day') return [6, 5, 4, 3, 2, 1, 0].map(k => addDays(cur, -k));
-  if (scope === 'week') return [7, 6, 5, 4, 3, 2, 1, 0].map(k => addDays(weekStart(cur), -7 * k));
+  if (scope === 'week') return [7, 6, 5, 4, 3, 2, 1, 0].map(k => addDays(cur, -7 * k));
   if (scope === 'month') return [5, 4, 3, 2, 1, 0].map(k => monthStart(addMonths(cur, -k)));
   const y = Number(cur.slice(0, 4));
   return [2, 1, 0].map(k => isoFromParts(y - k, 1, 1));
@@ -148,7 +148,7 @@ async function trendRows(scope: Scope, curStart: string): Promise<TrendPoint[]> 
  * 静默到期日 = 下周日（窗口周一 + 13 天）。
  * silentFor 判「until > 今天」，runWindow 判「until >= 窗口起点」：这条式子让两者在同一周里说同一句话。
  */
-export const silenceHorizon = (windowStart: string): string => addDays(weekStart(windowStart), 13);
+export const silenceHorizon = (windowStart: string, monday = true): string => addDays(weekStart(windowStart, monday), 13);
 
 /**
  * 一天 / 一周 / 一月 / 一年的账，取数走同一套判据，只有窗口长度不同（用户 11-24：
@@ -203,11 +203,12 @@ export async function buildWeekReport(ref: string, opts: WeekReportOptions = {})
 
 /** 除「六块文字」之外的取数，四档共用：那段文字是照周写的，日/月/年用不上它 */
 export async function collectPeriod(scope: Scope, ref: string, opts: WeekReportOptions = {}): Promise<BuiltPeriod> {
-  const { start, end } = windowFor(scope, ref);
+  const monday = await weekStartsOnMonday();
+  const { start, end } = windowFor(scope, ref, undefined, monday);
   const data = await windowData(scope, start, end);
   const insightRows = opts.analyze === false
     ? (await all('insight')).filter(i => i.scope === scope && i.window_start === start)
-    : (await ensureAnalysis(scope, start)).rows;
+    : (await ensureAnalysis(scope, start, undefined, monday)).rows;
   const stat = data.stat;
   const rows = await windowItems(start, end);
   const stalled = taskHistory(rows).map(s => ({
@@ -217,7 +218,7 @@ export async function collectPeriod(scope: Scope, ref: string, opts: WeekReportO
   const repeats = await repeatRows(rows);
   const ratios = data.tasks.flatMap(t => t.ratios);
   // 周档按探测器那把尺子静默到「下周日」，其余档就按住这一段
-  const silenced_until = scope === 'week' ? silenceHorizon(start) : addDays(end, 7);
+  const silenced_until = scope === 'week' ? silenceHorizon(start, monday) : addDays(end, 7);
   const trendRaw = await trendRows(scope, start);
   return {
     scope, start, end,
@@ -248,8 +249,9 @@ export async function collectPeriod(scope: Scope, ref: string, opts: WeekReportO
  * 到期（silenced_until < 窗口起点）后 runWindow 会自己把它放出来，不需要谁记得恢复。
  */
 export async function silenceWeekInsights(ruleId: string, ref: string, scope: Scope = 'week'): Promise<{ rule_id: string; silenced_until: string; ids: string[] }> {
-  const { start, end } = windowFor(scope, ref);
-  const until = scope === 'week' ? silenceHorizon(start) : addDays(end, 7);
+  const monday = await weekStartsOnMonday();
+  const { start, end } = windowFor(scope, ref, undefined, monday);
+  const until = scope === 'week' ? silenceHorizon(start, monday) : addDays(end, 7);
   // 只标这一档的库行：把月窗口的行标成「已处理」是替用户做了他没做的评价
   const rows = (await all('insight')).filter(i => i.rule_id === ruleId && i.scope === scope && i.window_start === start);
   // 顺手标成已投递：这条已经被用户看过并让它闭嘴了，提醒层不该再推第二次
@@ -267,6 +269,8 @@ export async function silenceWorried(
   ref: string, opts: { includeS5?: boolean; scope?: Scope } = {},
 ): Promise<{ silenced: string[]; kept: string[]; until: string }> {
   const scope = opts.scope ?? 'week';
+  const monday = await weekStartsOnMonday();
+  const until = silenceHorizon(windowFor(scope, ref, undefined, monday).start, monday);
   const worried = ['S1', 'S2', 'S4'];
   const all_ids = ['S0', 'S1', 'S2', 'S3', 'S4', 'S5'];
   const silenced: string[] = [];
@@ -275,10 +279,10 @@ export async function silenceWorried(
     silenced.push(id);
   }
   if (opts.includeS5) {
-    await silenceDetector('S5', silenceHorizon(windowFor(scope, ref).start));
+    await silenceDetector('S5', until);
     silenced.push('S5');
   }
-  return { silenced, kept: all_ids.filter(x => !silenced.includes(x)), until: silenceHorizon(windowFor(scope, ref).start) };
+  return { silenced, kept: all_ids.filter(x => !silenced.includes(x)), until };
 }
 
 /** 演示里完全没数据的那一周：报告六块必须齐全，每块一句「这周没记够」，不许留白 */
@@ -357,10 +361,10 @@ export async function reportYears(book: string): Promise<string[]> {
     .filter(year => /^\d{4}$/.test(year) && Number(year) <= newest).sort((a, b) => b.localeCompare(a));
 }
 
-export function periodColumns(scope: Scope, days: readonly DayActivity[]): DayCount[] {
+export function periodColumns(scope: Scope, days: readonly DayActivity[], monday = true): DayCount[] {
   const groups = new Map<string, DayCount>();
   for (const day of days) {
-    const key = scope === 'month' ? weekStart(day.date) : scope === 'year' ? monthStart(day.date) : day.date;
+    const key = scope === 'month' ? weekStart(day.date, monday) : scope === 'year' ? monthStart(day.date) : day.date;
     const label = scope === 'year' ? Number(day.date.slice(5, 7)) + '月' : day.date.slice(5).replace('-', '/');
     const column = groups.get(key) ?? { label, from: day.date, to: day.date, plan: 0, done: 0, settled: 0 };
     if (scope === 'week') column.wd = weekdayOf(day.date);

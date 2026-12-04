@@ -9,15 +9,17 @@ import type {
   DiffItem, DiffReportRow, LogEntryRow, MetricAspectRow, MetricBucketRow, OutcomeRow,
   PlanSlotRow, RoutineContext, Scope, TaskRow,
 } from '../types';
-import { addDays, addMonths, assertDate, rangeDates, round, weekStart } from '../core/date';
+import { addDays, addMonths, assertDate, dayKeyFor, rangeDates, round, weekStart } from '../core/date';
 import { expandRoutine, instanceMinutes } from '../core/routine';
 import type { LoopItem as OpenItem } from '../core/loops';
 import { median, quantile, fp } from '../core/normalize';
+import { needsPlanCheck, PLAN_CHECK_DEFERRED, settlementChecks } from '../core/plan';
 import {
   isBaselineLog, isBaselineSlot, logMinutes, reconcileDay, verifyAccounts, type AccountCheck, type DayMetrics, type ReconcileInput, type ReconcileResult,
 } from '../core/reconcile';
 import { all, byIndex, del, get, getDb, put, settingGet, slotUqKey, transact, type DayDiffDB, type RowOf, type StoreName } from './db';
 import type { IDBPTransaction } from 'idb';
+import { removeResolvedRollovers, undoRollover, writeRollover } from './rollover';
 
 export interface ReconcileBundle {
   date: string;
@@ -34,15 +36,18 @@ export interface ReconcileBundle {
 
 /** 底图格按 design §3.1 现算，不落库；与种子里已写死的 routine 格按 (日期, 时段) 去重。 */
 export async function baselineSlotsFor(date: string): Promise<PlanSlotRow[]> {
-  const routines = await all('routine');
-  const anchor = (await settingGet('anchor_date')) || date;
-  const ws = (await settingGet('week_starts_on_monday')) !== '0' ? 1 : 0;
-  const ctx: RoutineContext = { anchor_date: anchor, week_starts_on_monday: ws as 0 | 1 };
+  const [routines, anchor, week, cut, report] = await Promise.all([
+    all('routine'), settingGet('anchor_date'), settingGet('week_starts_on_monday'), settingGet('day_cut_hour'), get('diff_report', date),
+  ]);
+  const ws = week !== '0' ? 1 : 0;
+  const ctx: RoutineContext = { anchor_date: anchor || date, week_starts_on_monday: ws };
   // 这里不去重：底图是「视图层」唯一的来源（这次停开/改期要立刻在图上生效），
   // 与库里存量 routine 格的取舍交给 loadDay（那边保留真 id，裁定链才断不了）。
   const out: PlanSlotRow[] = [];
   for (const r of routines) {
-    const inst = expandRoutine(r, date, ctx);
+    const historical = r.archived_at && (date < dayKeyFor(new Date(r.archived_at), Number(cut ?? '4')) ||
+      !!report?.confirmed_at && report.confirmed_at <= r.archived_at);
+    const inst = expandRoutine(historical ? { ...r, archived_at: null } : r, date, ctx);
     if (!inst) continue;
     out.push({
       id: 'base:' + date + ':' + r.id, date, task_id: null, routine_id: r.id,
@@ -125,6 +130,7 @@ export interface DaySettle {
   check: AccountCheck;
   /** 桶账不平：这是实现缺陷，UI 要把「合计校验」一行标红，不能悄悄吞掉 */
   accountsBroken: boolean;
+  rollover?: { count: number; date: string; revert: () => Promise<void> };
 }
 
 /** 一天还开着时的证据补充：再排/交付物/后继都只看这天之后（analytics §3.0）。 */
@@ -145,7 +151,9 @@ async function gatherExtra(date: string, logs: LogEntryRow[]): Promise<Pick<Reco
  * 结账：算一遍对账 → 写 diff_report（version 自增）→ 落 metric_bucket/metric_aspect 的日桶。
  * 重算使用最新输入。较早开始的重算遇到新改动时，要重新读库。
  */
-export async function settleDay(date: string, opts: { confirm?: boolean } = {}): Promise<DaySettle> {
+export class SettlementBlocked extends Error {}
+
+export async function settleDay(date: string, opts: { confirm?: boolean; rolloverTo?: string; reviewAt?: Date } = {}): Promise<DaySettle> {
   for (let attempt = 0; attempt < 3; attempt++) {
     const prev = await get('diff_report', date);
     const bundle = await loadDay(date);
@@ -154,30 +162,22 @@ export async function settleDay(date: string, opts: { confirm?: boolean } = {}):
       date, slots: bundle.slots, logs: bundle.logs, tasks: bundle.tasks,
       outcomes: bundle.outcomes, routineCats: bundle.routineCats, ...extra,
     };
-    const result = reconcileDay(input);
-    const check = verifyAccounts(result, input);
+    const calculated = reconcileDay(input);
+    const check = verifyAccounts(calculated, input);
     const accountsBroken = Object.values(check).some(v => v !== 0);
     const now = new Date().toISOString();
-    const report: DiffReportRow = {
-      date,
-      planned_min: result.metrics.planned_min,
-      excluded_min: result.metrics.excluded_min,
-      unknown_min: result.metrics.unknown_min,
-      actual_min: result.metrics.actual_min,
-      items_json: JSON.stringify(result.items),
-      unplanned_json: JSON.stringify(result.unplanned),
-      metrics_json: JSON.stringify(result.metrics),
-      narrative: prev?.confirmed_at ? prev.narrative : result.narrative,
-      confirmed_at: prev?.confirmed_at ?? (opts.confirm ? now : null),
-      change_seq: prev?.change_seq ?? 0,
-      version: (prev?.version ?? 0) + 1,
-      created_at: prev?.created_at ?? now,
-    };
-    report.snapshot_fp = snapshotFingerprint(report);
+    const confirmedAt = prev?.confirmed_at ?? (opts.confirm ? now : null);
+    const to = opts.rolloverTo;
+    const revised = !!opts.confirm && !!prev?.rollover_checked && !!prev.needs_recompute;
+    const canCarry = !!to && !!confirmedAt && (!prev?.rollover_checked || revised) && !accountsBroken;
     const kb = Number(await settingGet('kb_version')) || null;
-    const bucket = dayBucket(report, result.metrics, bundle.logs.length, kb);
-    const stores: StoreName[] = ['diff_report', 'metric_bucket', 'metric_aspect', 'analysis_state'];
+    const stores: StoreName[] = ['diff_report', 'metric_bucket', 'metric_aspect', 'analysis_state', 'setting'];
+    if (opts.reviewAt) stores.push('reminder_fire');
     if (!prev) stores.push('plan_slot', 'log_entry', 'outcome');
+    if (canCarry) {
+      if (prev) stores.push('plan_slot', 'outcome', 'log_entry');
+      stores.push('task');
+    }
     const written = await transact(stores, 'readwrite', async tx => {
       const reports = tx.objectStore('diff_report');
       const current = await reports.get(date);
@@ -191,13 +191,57 @@ export async function settleDay(date: string, opts: { confirm?: boolean } = {}):
         const inputRows = [raw[0], raw[1], raw[2].filter(row => row.date === date)];
         if (JSON.stringify(inputRows) !== JSON.stringify([bundle.storedSlots, bundle.logs, bundle.outcomes])) return false;
       }
+      if (opts.reviewAt) {
+        const cut = Number((await tx.objectStore('setting').get('day_cut_hour'))?.value ?? '4');
+        const reminders = await tx.objectStore('reminder_fire').index('by_date').getAll(date);
+        const deferred = new Set(reminders.filter(row => row.ack && row.rule_id.startsWith(PLAN_CHECK_DEFERRED))
+          .map(row => row.rule_id.slice(PLAN_CHECK_DEFERRED.length)));
+        const { future, waiting } = settlementChecks(calculated.items, bundle.slots, deferred, cut, opts.reviewAt);
+        if (future.size) throw new SettlementBlocked('还有计划时段未结束，结束后再结账。');
+        if (waiting.size) throw new SettlementBlocked('请先确认留到结账的事项。');
+      }
+      const removed = canCarry && revised ? await removeResolvedRollovers(tx, date, to, calculated.items) : new Set<string>();
+      const alreadyUnfinished = revised ? new Set(reportItems(prev!).items.filter(item => item.bucket === 'missed' || item.bucket === 'partial')
+        .map(item => item.plan_slot_id)) : new Set();
+      const moves = canCarry ? await writeRollover(tx, date, to,
+        calculated.items.filter(item => !alreadyUnfinished.has(item.plan_slot_id)), now) : [];
+      const moved = new Set(moves.flatMap(move => move.sources.map(slot => slot.id)));
+      const result = !moves.length && !removed.size ? calculated : {
+        ...calculated,
+        items: calculated.items.map(item => item.plan_slot_id && moved.has(item.plan_slot_id)
+          ? { ...item, shifted_to: to } : item.plan_slot_id && removed.has(item.plan_slot_id)
+            ? { ...item, shifted_to: undefined } : item),
+      };
+      const report: DiffReportRow = {
+        date,
+        planned_min: result.metrics.planned_min,
+        excluded_min: result.metrics.excluded_min,
+        unknown_min: result.metrics.unknown_min,
+        actual_min: result.metrics.actual_min,
+        items_json: JSON.stringify(result.items),
+        unplanned_json: JSON.stringify(result.unplanned),
+        metrics_json: JSON.stringify(result.metrics),
+        narrative: prev?.confirmed_at ? prev.narrative : result.narrative,
+        confirmed_at: confirmedAt,
+        rollover_checked: canCarry || prev?.rollover_checked ? true : undefined,
+        change_seq: prev?.change_seq ?? 0,
+        version: (prev?.version ?? 0) + 1,
+        created_at: prev?.created_at ?? now,
+      };
+      report.snapshot_fp = snapshotFingerprint(report);
       await reports.put(report);
-      await tx.objectStore('metric_bucket').put(bucket);
+      await tx.objectStore('metric_bucket').put(dayBucket(report, result.metrics, bundle.logs.length, kb));
       await replaceAspectRows(tx, 'day', date, [{ items: result.items, m: result.metrics }]);
       await markRollupsChanged(tx, date);
-      return true;
+      return { report, result, moves };
     });
-    if (written) return { report, result, check, accountsBroken };
+    if (written) {
+      const { report, result, moves } = written;
+      const rollover = to && moves.length ? { count: moves.length, date: to, revert: async () => {
+        if (await undoRollover(date, moves)) await recomputeDay(date);
+      } } : undefined;
+      return { report, result, check, accountsBroken, rollover };
+    }
   }
   throw new Error('这天的记录刚有变动，请再重算一次');
 }
@@ -206,18 +250,35 @@ export async function readDayReport(date: string): Promise<DiffReportRow | undef
   return get('diff_report', date);
 }
 
+/** 用户结账时，续排到下一本仍可使用的账。 */
+export function confirmDay(date: string, book: string, reviewAt?: Date): Promise<DaySettle> {
+  const next = addDays(date, 1);
+  return settleDay(date, { confirm: true, rolloverTo: next >= book ? next : undefined, reviewAt });
+}
+
+/** 兼容升级前已经结过的上一日，其他历史日期只在用户核对时处理。 */
+export async function rolloverYesterday(book: string): Promise<DaySettle['rollover']> {
+  const day = addDays(book, -1);
+  const report = await readDayReport(day);
+  if (!report?.confirmed_at || report.rollover_checked || report.needs_recompute) return;
+  return (await settleDay(day, { rolloverTo: book })).rollover;
+}
+
 /** 重算一天但不写 confirmed_at：数据变了（补记、改判）之后 UI 调它刷新展示 */
 export const recomputeDay = (date: string) => settleDay(date, { confirm: false });
 
-export async function recomputeConfirmedDays(start: string, end: string): Promise<number> {
+export async function recomputeConfirmedDays(start: string, end: string, book?: string): Promise<number> {
   const dates = (await rangeReports(start, end)).filter(r => r.confirmed_at && (r.needs_recompute || r.change_seq == null));
-  for (const report of dates) await recomputeDay(report.date);
+  for (const report of dates) {
+    if (book && report.needs_recompute) await confirmDay(report.date, book);
+    else await recomputeDay(report.date);
+  }
   return dates.length;
 }
 
-const bucketStartFor = (scope: Scope, date: string): string => {
+const bucketStartFor = (scope: Scope, date: string, monday: boolean): string => {
   if (scope === 'day') return date;
-  if (scope === 'week') return weekStart(date);
+  if (scope === 'week') return weekStart(date, monday);
   if (scope === 'month') return date.slice(0, 7) + '-01';
   return date.slice(0, 4) + '-01-01';
 };
@@ -371,14 +432,15 @@ function dayBucket(report: DiffReportRow, m: DayMetrics, logCount: number, kb: n
  * 物化缓存本身在 metric_bucket.fp_l0 上，两件事不要混为一谈。
  */
 export async function invalidateRollups(date: string): Promise<void> {
-  await transact(['analysis_state'], 'readwrite', tx => markRollupsChanged(tx, date));
+  await transact(['analysis_state', 'setting'], 'readwrite', tx => markRollupsChanged(tx, date));
 }
 
 async function markRollupsChanged(tx: IDBPTransaction<DayDiffDB, StoreName[], 'readwrite'>, date: string): Promise<void> {
   const now = new Date().toISOString();
   const store = tx.objectStore('analysis_state');
+  const monday = (await tx.objectStore('setting').get('week_starts_on_monday'))?.value !== '0';
   for (const scope of ['week', 'month', 'year'] as Scope[]) {
-    await store.put({ scope, analyzed_through: addDays(bucketStartFor(scope, date), -1), last_fp: 'dirty', updated_at: now });
+    await store.put({ scope, analyzed_through: addDays(bucketStartFor(scope, date, monday), -1), last_fp: 'dirty', updated_at: now });
   }
 }
 
@@ -500,7 +562,7 @@ export async function openLoops(ledger: string, limit = 20): Promise<OpenItem[]>
 /**
  * 打开对账页：有报告就读报告，没有就现场算一遍（不落库，结账才落）
  */
-export async function previewDay(date: string, options?: { bundle: ReconcileBundle; deferRoutineMisses: boolean }): Promise<ReconcileResult> {
+export async function previewDay(date: string, options?: { bundle: ReconcileBundle; deferRoutineMisses?: boolean }): Promise<ReconcileResult> {
   const bundle = options?.bundle ?? await loadDay(date);
   const extra = await gatherExtra(date, bundle.logs);
   return reconcileDay({ date, slots: bundle.slots, logs: bundle.logs, tasks: bundle.tasks, outcomes: bundle.outcomes,
@@ -519,10 +581,10 @@ export function reportItems(report: DiffReportRow): { items: DiffItem[]; unplann
   };
 }
 
-/** 待判队列：unknown 且置信最高的先出，一天最多问 3 条（§10.1 追问预算由提醒中心执行） */
-export function pendingRulings(res: ReconcileResult): DiffItem[] {
-  return [...res.items]
-    .filter(i => i.bucket === 'unknown')
+/** 待判队列：未结账时也可核对系统推断的遗漏，手动裁定优先。 */
+export function pendingRulings(res: ReconcileResult, { includeInferredMisses = false } = {}): DiffItem[] {
+  return res.items
+    .filter(i => includeInferredMisses ? needsPlanCheck(i) : i.bucket === 'unknown')
     .sort((a, b) => b.confidence - a.confidence || b.planned_min - a.planned_min);
 }
 

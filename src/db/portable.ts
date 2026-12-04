@@ -4,7 +4,7 @@
 import { STORES, STORE_NAMES } from './stores';
 import { all, get, restoreShiftLinks, settingGet, transact, type DayDiffDB, type StoreName } from './db';
 import type { IDBPTransaction } from 'idb';
-import { addDays, dayKeyFor, isValidDate, rangeDates } from '../core/date';
+import { addDays, dayKeyFor, isValidDate, parseHM, rangeDates } from '../core/date';
 import { buildIcs, type FeedEvent } from '../core/ics';
 import { expandRange } from '../core/routine';
 import { ALL_BUCKETS, type DayMetrics } from '../core/reconcile';
@@ -66,7 +66,8 @@ function knownStores(): StoreName[] {
 
 const RECOVERY_KEY = 'backup_before_restore';
 const isPrivateSetting = (row: unknown): boolean =>
-  typeof row === 'object' && row != null && 'key' in row && (row.key === 'llm_key' || row.key === RECOVERY_KEY);
+  typeof row === 'object' && row != null && 'key' in row &&
+  (row.key === 'llm_key' || row.key === 'llm_budget_reservations' || row.key === RECOVERY_KEY);
 
 async function snapshotIn(tx: IDBPTransaction<DayDiffDB, StoreName[], 'readonly' | 'readwrite'>): Promise<Snapshot> {
   const rows: Record<string, unknown[]> = {};
@@ -98,6 +99,32 @@ const REQUIRED_REPORT_METRICS = [
   'unknown_min', 'excluded_min', 'excluded_cnt', 'unplanned_min', 'planned_cnt', 'done_cnt',
   'missed_cnt', 'unknown_cnt', 'shift_cnt',
 ] as const satisfies readonly (keyof DayMetrics)[];
+
+const clock = (value: unknown): boolean => typeof value === 'string' && /^(?:[01]?\d|2[0-3]):[0-5]\d$/.test(value);
+const dateOrEmpty = (value: unknown): boolean => value == null || typeof value === 'string' && isValidDate(value);
+
+function validateLedgerRows(name: StoreName, rows: readonly unknown[]) {
+  if (name === 'diff_report') { validateReportRows(rows); return; }
+  for (const value of rows) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('备份里的 ' + name + ' 记录有损坏。请换一份原始备份。');
+    const row = value as Record<string, unknown>;
+    const title = typeof row.title === 'string' && !!row.title.trim();
+    let valid = true;
+    if (name === 'routine') valid = title && clock(row.start_time) && clock(row.end_time) &&
+      Array.isArray(row.weekdays) && row.weekdays.every(day => Number.isInteger(day) && day >= 1 && day <= 7) &&
+      typeof row.category === 'string' && ['all', 'odd', 'even'].includes(String(row.week_parity)) &&
+      dateOrEmpty(row.start_date) && dateOrEmpty(row.end_date) &&
+      Array.isArray(row.cancel_dates) && row.cancel_dates.every(day => typeof day === 'string' && isValidDate(day));
+    if (name === 'task') valid = typeof row.title === 'string' && typeof row.state === 'string' &&
+      typeof row.created_at === 'string' && typeof row.updated_at === 'string' && Number.isFinite(row.shift_count) &&
+      dateOrEmpty(row.due_date) && dateOrEmpty(row.deadline_completed_on) && dateOrEmpty(row.deadline_completed_ledger);
+    if (name === 'plan_slot' || name === 'log_entry') valid = typeof row.date === 'string' && isValidDate(row.date) &&
+      (row.start_time == null || clock(row.start_time)) && (row.end_time == null || clock(row.end_time)) &&
+      (name === 'plan_slot' ? row.minutes == null || Number.isFinite(row.minutes) : Number.isFinite(row.minutes));
+    if (name === 'setting') valid = typeof row.value === 'string';
+    if (!valid) throw new Error('备份里的 ' + name + ' 记录有损坏。请换一份原始备份。');
+  }
+}
 
 function validateReportRows(rows: readonly unknown[]): void {
   for (const entry of rows) {
@@ -161,7 +188,7 @@ export function parseSnapshot(text: string): Snapshot {
       if (seen.has(id)) throw new Error('备份里的 ' + name + ' 有重复记录。请换一份原始备份。');
       seen.add(id);
     }
-    if (name === 'diff_report') validateReportRows(rows);
+    validateLedgerRows(name, rows);
   }
   if (!knownStores().some(name => Object.hasOwn(s.rows!, name))) throw new Error('备份中没有可恢复的数据表。');
   const counts = Object.fromEntries(knownStores().map(name => [name, (s.rows![name] ?? []).length]));
@@ -179,7 +206,7 @@ export async function restoreSnapshot(s: Snapshot, localKey?: string, retainCurr
       throw new Error('备份里的 ' + n + ' 不是数组，文件已损坏。下一步：换一份重新导出。');
     }
   }
-  validateReportRows(s.rows.diff_report ?? []);
+  for (const name of names) validateLedgerRows(name, s.rows[name] ?? []);
   const wanted = Object.keys(s.rows).filter(k => (names as string[]).includes(k)) as StoreName[];
   const skipped = Object.keys(s.rows).filter(k => !(names as string[]).includes(k));
   const stores: Record<string, number> = {};
@@ -244,7 +271,8 @@ export async function buildFeedIcs(days = 30, now = new Date()): Promise<string>
     const task = s.task_id ? byId.get(s.task_id) : null;
     events.push({
       uid: 'daydiff-p-' + s.id, title: '[计划] ' + (task?.title ?? '没绑事务的时段'),
-      date: s.date, start_time: s.start_time, end_time: s.end_time,
+      date: parseHM(s.start_time) < cut * 60 ? addDays(s.date, 1) : s.date,
+      start_time: s.start_time, end_time: s.end_time,
       alarm_min: alarm,
       note: 'DayDiff 排的计划，实际做了多久在 App 里对账',
     });

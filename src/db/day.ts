@@ -6,7 +6,8 @@
 import type { AxisItem, DayAxis } from '../core/axis';
 import { buildAxis } from '../core/axis';
 import type { DiffItem, LogEntryRow, PlanSlotRow, TaskRow } from '../types';
-import { addDays, dayKeyFor, dayWord, isValidDate, localISODate, MINUTES_PER_DAY, nowMinutes, offsetOfMinute, parseHM, toHM } from '../core/date';
+import { addDays, dayKeyFor, dayWord, isValidDate, ledgerClockAt, localISODate, MINUTES_PER_DAY, nowMinutes, offsetOfMinute, parseHM, toHM } from '../core/date';
+import { needsPlanCheck, planCheckAt } from '../core/plan';
 import { parseQuick, quickPreviewLabel, type QuickParse } from '../core/quicklog';
 import { normalize } from '../core/normalize';
 import { all, asSlot, byIndex, del, get, markReportsChanged, put, settingGet, transact } from './db';
@@ -62,6 +63,7 @@ export interface DayView {
   unknown_cnt: number;
   /** 这天结过账没有：「下一步」条靠它决定是催判定还是催结账 */
   settled: boolean;
+  confirmedAt?: string | null;
   needs_recompute: boolean;
   now_min: number | null;
   timer: TimerState | null;
@@ -236,20 +238,36 @@ export async function dayView(date: string, today?: string, now?: Date): Promise
     planned_min: axis.planned_min, load: axis.load,
     metrics: rec.metrics, unknown_cnt: rec.metrics.unknown_cnt - pendingRoutineCount,
     settled: !!report?.confirmed_at,
+    confirmedAt: report?.confirmed_at,
     needs_recompute: !!report?.needs_recompute,
     now_min: date === ref ? clock : null,
     timer: timer && timerBelongsTo(timer, date, cut) ? { ...timer, started_min: wallMinutes(timer.started_at) } : null,
   };
 }
 
-export function nextScheduledBlock(view: DayView): DayBlock | undefined {
-  if (!view.is_today || view.now_min == null) return;
-  const now = offsetOfMinute(view.now_min, view.cut_hour);
+export function nextScheduledBlock(view: DayView, nowMin = view.now_min): DayBlock | undefined {
+  if (!view.is_today || nowMin == null) return;
+  const now = offsetOfMinute(nowMin, view.cut_hour);
   const offset = (block: DayBlock) => offsetOfMinute(block.start, view.cut_hour);
   return view.blocks
     .filter(block => (block.kind === 'baseline' || block.kind === 'plan') && offset(block) >= now &&
       (!block.item || block.item.bucket === 'unknown'))
     .sort((a, b) => offset(a) - offset(b))[0];
+}
+
+export function overduePlanChecks(view: DayView, now: Date) {
+  const cut = view.cut_hour;
+  const book = dayKeyFor(now, cut);
+  const carry = view.date === addDays(book, -1);
+  if (view.date !== book && !carry) return [];
+  const plans = [...view.blocks.filter(block => block.kind === 'plan'), ...view.list_rows];
+  return plans.flatMap(({ slot, item }) => {
+    if (!slot?.start_time || slot.id === view.timer?.slot_id || !item || !needsPlanCheck(item)) return [];
+    const due = planCheckAt(slot, cut);
+    if (!due || due > now || carry && dayKeyFor(due, cut) !== book) return [];
+    if (view.settled && (!view.confirmedAt || due.getTime() <= Date.parse(view.confirmedAt))) return [];
+    return [{ slot, item, due: due.getTime() }];
+  }).sort((a, b) => b.due - a.due);
 }
 
 const timerDay = (t: TimerState, cut: number): string => t.date ?? dayKeyFor(new Date(t.started_at), cut);
@@ -588,23 +606,50 @@ export async function cancelTimer(timer: TimerState): Promise<void> {
 
 /** 停止即入账，不再弹确认（design §2「记一件事的实际」2 tap） */
 export async function stopTimer(): Promise<{ log: LogEntryRow; minutes: number; revert: () => Promise<void> } | null> {
-  const row = await transact(['setting', 'log_entry', 'diff_report'], 'readwrite', async tx => {
+  const rows = await transact(['setting', 'log_entry', 'diff_report'], 'readwrite', async tx => {
     const settings = tx.objectStore('setting');
     const st = parseTimer((await settings.get(TIMER_KEY))?.value);
     if (!st) return null;
     const cut = Number((await settings.get('day_cut_hour'))?.value ?? '4');
-    const minutes = Math.max(1, Math.round((Date.now() - new Date(st.started_at).getTime()) / 60000));
-    const start = wallMinutes(st.started_at);
-    const log = quickLogRow({
-      date: timerDay(st, cut), text: st.title, start_min: start, end_min: start + minutes,
-      minutes, task_id: st.task_id,
+    const started = new Date(st.started_at);
+    const minutes = Math.max(1, Math.round((Date.now() - started.getTime()) / 60000));
+    const date = timerDay(st, cut);
+    const makeRow = (day: string, start: number, length: number) => quickLogRow({
+      date: day, text: st.title, start_min: start, end_min: start + length, minutes: length, task_id: st.task_id,
     });
-    await tx.objectStore('log_entry').put(log);
-    await markReportsChanged(tx, log.date);
+    const logs: LogEntryRow[] = [];
+    if (minutes < MINUTES_PER_DAY) {
+      logs.push(makeRow(date, nowMinutes(started), minutes));
+    } else {
+      let at = started;
+      let left = minutes;
+      while (left > 0) {
+        const book = dayKeyFor(at, cut);
+        const boundary = ledgerClockAt(addDays(book, 1), 0, cut);
+        // 不让单条实录超过一圈钟面，夏令时切换日也一样。
+        const size = Math.min(left, MINUTES_PER_DAY - 1, Math.max(1, Math.round((boundary.getTime() - at.getTime()) / 60000)));
+        logs.push(makeRow(book, nowMinutes(at), size));
+        at = new Date(at.getTime() + size * 60000);
+        left -= size;
+      }
+    }
+    for (const log of logs) await tx.objectStore('log_entry').add(log);
+    await markReportsChanged(tx, ...logs.map(log => log.date));
     await settings.delete(TIMER_KEY);
-    return log;
+    return logs;
   });
-  return row && { log: row, minutes: row.minutes, revert: () => del('log_entry', row.id) };
+  if (!rows) return null;
+  return { log: rows[0], minutes: rows.reduce((sum, log) => sum + log.minutes, 0),
+    revert: () => transact(['log_entry', 'diff_report'], 'readwrite', async tx => {
+      const store = tx.objectStore('log_entry');
+      const changed: string[] = [];
+      for (const row of rows) {
+        if (JSON.stringify(await store.get(row.id)) !== JSON.stringify(row)) continue;
+        await store.delete(row.id);
+        changed.push(row.date);
+      }
+      await markReportsChanged(tx, ...changed);
+    }) };
 }
 
 export const tomorrowOf = (date: string): string => addDays(date, 1);

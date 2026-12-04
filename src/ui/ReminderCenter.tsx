@@ -5,7 +5,6 @@
 import { useState } from 'react';
 import { ChevronDown, ChevronUp, Lightbulb } from 'lucide-react';
 import { REMINDER_ACTIONS } from '../core/reminder';
-import { toHM, nowMinutes } from '../core/date';
 import { ackReminder, listFires, openReminders, silenceReminder } from '../db/notify';
 import type { ReminderItem } from '../db/notify';
 import { Sheet } from './sheet';
@@ -16,12 +15,10 @@ import { toast } from './toast';
 
 export type ActionRunner = (actionId: string, arg?: { taskId?: string | null; slotId?: string | null }) => Promise<boolean | void>;
 
-const hhmm = () => toHM(nowMinutes());
-
-export function NudgeBar({ date, showDayClose, onOpen }: { date: string; showDayClose: boolean; onOpen: () => void }) {
+export function NudgeBar({ date, clock, showDayClose, onOpen }: { date: string; clock: string; showDayClose: boolean; onOpen: () => void }) {
   const { data } = useLive(async () =>
-    (await openReminders(date, hhmm())).find(item => showDayClose || item.kind !== 'day_close') ?? null,
-  [date, showDayClose], null as ReminderItem | null);
+    (await openReminders(date, clock)).find(item => showDayClose || item.kind !== 'day_close') ?? null,
+  [date, clock, showDayClose], null as ReminderItem | null);
   if (!data) return null;
   return (
     <div className="nudge" role="status">
@@ -32,17 +29,17 @@ export function NudgeBar({ date, showDayClose, onOpen }: { date: string; showDay
   );
 }
 
-export function ReminderCenter({ open, onClose, date, run, showDayClose = true }: {
-  open: boolean; onClose: () => void; date: string; run: ActionRunner; showDayClose?: boolean;
+export function ReminderCenter({ open, onClose, date, clock, run, showDayClose = true }: {
+  open: boolean; onClose: () => void; date: string; clock: string; run: ActionRunner; showDayClose?: boolean;
 }) {
   const [showSkipped, setShowSkipped] = useState(false);
+  const empty = { items: [] as ReminderItem[], fires: [] as { rule_id: string }[] };
   const { data } = useLive(
-    async () => ({
-      items: (await openReminders(date, hhmm())).filter(item => showDayClose || item.kind !== 'day_close'),
+    async () => open ? ({
+      items: (await openReminders(date, clock)).filter(item => showDayClose || item.kind !== 'day_close'),
       fires: await listFires(date),
-    }),
-    [open, date, showDayClose],
-    { items: [] as ReminderItem[], fires: [] as { rule_id: string }[] },
+    }) : empty,
+    [open, date, clock, showDayClose], empty,
   );
 
   return (

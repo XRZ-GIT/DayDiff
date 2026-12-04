@@ -6,7 +6,7 @@
 import type { IsoDate, RoutineRow } from '../types';
 import type { ScenarioTemplate, TemplateRoutine } from '../core/templates';
 import { addDays, diffDays, weekdayOf } from '../core/date';
-import { dayCycleRrule } from '../core/routine';
+import { dayCycleRrule, expandRoutine } from '../core/routine';
 import { all, del, get, put, settingGet, settingSet, transact } from './db';
 
 const nid = () => 'r_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5);
@@ -114,12 +114,35 @@ export async function archiveRoutine(id: string): Promise<() => Promise<void>> {
 
 /** 改期：把某个日期的这一格挪到另一天（底图跟着 move_dates 走，不改规则本身） */
 export async function moveInstance(id: string, from: IsoDate, to: IsoDate): Promise<() => Promise<void>> {
-  const row = await get('routine', id);
-  if (!row) return async () => {};
-  const before = { ...row };
-  const move_dates = { ...row.move_dates, [from]: to };
-  await put('routine', { ...row, move_dates, updated_at: nowIso() });
-  return async () => { await put('routine', before); };
+  const { before, after } = await transact(['routine', 'setting', 'diff_report'], 'readwrite', async tx => {
+    const store = tx.objectStore('routine');
+    const row = await store.get(id);
+    const settings = tx.objectStore('setting');
+    const ctx = {
+      anchor_date: (await settings.get('anchor_date'))?.value || row?.start_date || from,
+      week_starts_on_monday: (await settings.get('week_starts_on_monday'))?.value === '0' ? 0 as const : 1 as const,
+    };
+    const reports = tx.objectStore('diff_report');
+    const occurrence = row && expandRoutine(row, from, ctx);
+    if (!row || from === to || (await reports.get(from))?.confirmed_at || (await reports.get(to))?.confirmed_at ||
+      !occurrence) throw new Error('这条日程当前无法改期。');
+    if (expandRoutine(row, to, ctx)) throw new Error('目标日期已有同一日程，已保留原来的安排。');
+    const source = occurrence.moved_from ?? from;
+    const move_dates = { ...row.move_dates, [source]: to };
+    if (to === source) delete move_dates[source];
+    const next = { ...row, move_dates, updated_at: nowIso() };
+    const target = expandRoutine(next, to, ctx);
+    if (!target || (target.moved_from ?? to) !== source) throw new Error('目标日期超出日程范围，已保留原来的安排。');
+    await store.put(next);
+    return { before: row, after: next };
+  });
+  return () => transact(['routine', 'diff_report'], 'readwrite', async tx => {
+    const store = tx.objectStore('routine');
+    if (JSON.stringify(await store.get(id)) !== JSON.stringify(after)) return;
+    const reports = tx.objectStore('diff_report');
+    if ((await reports.get(from))?.confirmed_at || (await reports.get(to))?.confirmed_at) return;
+    await store.put(before);
+  });
 }
 
 /** 自然语言建日常：「每周三晚 7 点半健身 90 分钟」——规则解析，不调模型 */

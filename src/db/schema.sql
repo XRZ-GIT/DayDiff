@@ -32,7 +32,7 @@ CREATE TABLE task (
   state TEXT NOT NULL DEFAULT 'vague',              -- vague|ready|doing|done|dropped|someday
   concreteness INTEGER NOT NULL DEFAULT 0,
   deliverable TEXT, first_step TEXT, estimate_min INTEGER, due_date TEXT,
-  deadline_tracked INTEGER, deadline_completed_on TEXT,
+  deadline_tracked INTEGER, deadline_completed_on TEXT, deadline_completed_ledger TEXT,
   routine_id TEXT, parent_id TEXT,
   origin TEXT NOT NULL DEFAULT 'manual', shift_count INTEGER NOT NULL DEFAULT 0,
   aspect TEXT, verb_class TEXT, text_fp TEXT,
@@ -47,7 +47,7 @@ CREATE TABLE plan_slot (
   start_time TEXT, end_time TEXT,
   planned_mode TEXT NOT NULL DEFAULT 'timed', due_hint TEXT, minutes INTEGER,
   source TEXT NOT NULL DEFAULT 'manual', confirmed INTEGER NOT NULL DEFAULT 1,
-  shifted_from_id TEXT, shifted_to_date TEXT,
+  shifted_from_id TEXT, shifted_to_date TEXT, shifted_after_close INTEGER,
   created_at TEXT NOT NULL, updated_at TEXT NOT NULL
 );
 -- NULL 在 SQLite 唯一索引里互不相等，必须 IFNULL 兜住，否则 list 模式去重失效
@@ -78,7 +78,7 @@ CREATE TABLE diff_report (
   unknown_min INTEGER NOT NULL DEFAULT 0, actual_min INTEGER NOT NULL,
   items_json TEXT NOT NULL, unplanned_json TEXT NOT NULL DEFAULT '[]',
   metrics_json TEXT NOT NULL, narrative TEXT,
-  confirmed_at TEXT, needs_recompute INTEGER, change_seq INTEGER, snapshot_fp TEXT,
+  confirmed_at TEXT, rollover_checked INTEGER, needs_recompute INTEGER, change_seq INTEGER, snapshot_fp TEXT,
   version INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL
 );
 

@@ -7,6 +7,7 @@ import { MIN_DAYS } from '../core/detect';
 import { TRUST_GATE } from '../core/reconcile';
 import type { Scope } from '../types';
 import { todayLedger } from '../db/day';
+import { weekStartsOnMonday } from '../db/db';
 import { recomputeConfirmedDays } from '../db/diff';
 import { windowData, windowFor } from '../db/insight';
 import { suggestReportReview } from '../db/llm';
@@ -49,8 +50,8 @@ function periodShift(scope: Scope, ref: string, by: number) {
   return addDays(ref, by * (scope === 'week' ? 7 : 1));
 }
 
-function PeriodPicker({ scope, ref, end, picked, book, years, change }: {
-  scope: Scope; ref: string; end: string; picked: string; book: string; years: string[];
+function PeriodPicker({ scope, ref, end, picked, book, years, monday, change }: {
+  scope: Scope; ref: string; end: string; picked: string; book: string; years: string[]; monday: boolean;
   change: (date: string, scope?: Scope) => void;
 }) {
   const input = useRef<HTMLInputElement>(null);
@@ -72,10 +73,10 @@ function PeriodPicker({ scope, ref, end, picked, book, years, change }: {
           onClick={() => { try { input.current?.showPicker?.(); } catch { /* WebView opens its native control. */ } }}
           onChange={event => { if (event.target.value) change(event.target.value + (scope === 'month' ? '-01' : '')); }} />}
       </div>
-      <button className="iconbtn" type="button" aria-label={'下一' + unit} disabled={ref >= bucketStartFor(scope, book)}
+      <button className="iconbtn" type="button" aria-label={'下一' + unit} disabled={ref >= bucketStartFor(scope, book, monday)}
         onClick={() => change(periodShift(scope, ref, 1))}><ChevronRight size={18} /></button>
     </div>
-    {ref < bucketStartFor(scope, book) && <button className="btn btn--sm btn--quiet report-today" type="button" onClick={() => change(book)}>回到这{unit}</button>}
+    {ref < bucketStartFor(scope, book, monday) && <button className="btn btn--sm btn--quiet report-today" type="button" onClick={() => change(book)}>回到这{unit}</button>}
   </>;
 }
 
@@ -115,11 +116,12 @@ function RhythmDetails({ label, items, select }: { label: string; items: Activit
 
 export function ReportPage() {
   const book = useDayBook(todayLedger);
+  const { data: monday, error: weekError } = useLive(weekStartsOnMonday, [], null);
   const query = routeQuery(useHash());
   const scope = SCOPES.find(s => s === query.get('scope')) ?? 'week';
   const picked = routeDate(query.get('d'), book, book);
-  const ref = bucketStartFor(scope, picked.value);
-  const { start, end } = windowFor(scope, ref);
+  const ref = bucketStartFor(scope, picked.value, monday ?? true);
+  const { start, end } = windowFor(scope, ref, undefined, monday ?? true);
   const to = end > book ? book : end;
   const periodKey = scope + ':' + start;
   const action = useActions(ref);
@@ -132,6 +134,7 @@ export function ReportPage() {
   const panel = selection?.key === periodKey ? selection.panel : null;
   const modelAvailable = useModelAvailable(true);
   const { data, ready, error } = useLive(async () => {
+    if (monday == null) return null;
     const [wd, rows, years] = await Promise.all([
       windowData(scope, start, to), windowItems(start, to),
       scope === 'year' ? reportYears(book) : Promise.resolve([]),
@@ -145,7 +148,7 @@ export function ReportPage() {
     const evidenceKey = JSON.stringify([periodKey, fp(rows), fp([...activity.groupNames]), fp([...activity.separateTitles]),
       fp(focus.risks.map(({ id, date, due, missed, shifted, partial }) => [id, date, due, missed, shifted, partial]))]);
     return { wd, rows, activity, years, reviews, goals, focus, input, evidenceKey };
-  }, [periodKey, book], null);
+  }, [periodKey, book, monday], null);
   const { data: detail, error: detailError } = useLive(async () => {
     if (!detailsOpen) return null;
     const [built, chart, comparison] = await Promise.all([
@@ -171,7 +174,7 @@ export function ReportPage() {
     if (rebuilding) return;
     setRebuilding(true);
     try {
-      const count = await runAction(() => recomputeConfirmedDays(start, end));
+      const count = await runAction(() => recomputeConfirmedDays(start, end, book));
       toast(count ? '已重算 ' + count + ' 天，报告已更新' : '这段账已经是最新的');
     } catch {
       invalidate();
@@ -179,7 +182,7 @@ export function ReportPage() {
     } finally { setRebuilding(false); }
   }
 
-  if (error) return <div className="page"><LoadError retry={invalidate} /></div>;
+  if (error || weekError) return <div className="page"><LoadError retry={invalidate} /></div>;
   if (!ready || !data) return <div className="page"><h1 className="page-title">报告</h1><Skeleton rows={8} /></div>;
   const { wd, rows, activity, reviews, focus, goals: localGoals, input } = data;
   const { chart, comparison, trend, insights } = detail ?? {};
@@ -207,7 +210,7 @@ export function ReportPage() {
     partial: rows.filter(row => row.work && row.bucket === 'partial').length,
     missed: rows.filter(row => row.work && row.bucket === 'missed').length,
     dropped: rows.filter(row => row.work && row.bucket === 'dropped').length });
-  const series = chart && planActualByCount(periodColumns(scope, chart.days));
+  const series = chart && planActualByCount(periodColumns(scope, chart.days, monday ?? true));
   const current = comparison?.current, previous = comparison?.previous;
   const canCompare = !changed && current && previous && current.rate != null && previous.rate != null
     && current.settled >= MIN_DAYS[scope] && previous.settled >= MIN_DAYS[scope];
@@ -239,7 +242,7 @@ export function ReportPage() {
         <h1 className="page-title">报告</h1>
         <button type="button" className="btn btn--sm btn--text" onClick={() => open({ kind: 'search' })}><Search size={15} aria-hidden="true" /> 查找历史</button>
       </div>
-      <PeriodPicker scope={scope} ref={ref} end={end} picked={picked.value} book={book} years={data.years} change={change} />
+      <PeriodPicker scope={scope} ref={ref} end={end} picked={picked.value} book={book} years={data.years} monday={monday ?? true} change={change} />
     </header>
     {picked.invalid && <p className="meta" role="status">链接里的日期不可用，已打开当前期间。</p>}
     <ReportOverview book={book} bookSettled={focus.bookSettled} settled={settledDays} days={days}
@@ -420,7 +423,7 @@ export function ReportPage() {
         {panel?.kind === 'routine' && <ul className="list">{panel.value.occurrences.map((item, i) => <li key={item.date + i} className="report-entry">
           <span>{item.date} · {item.status}</span><a href={ledgerLink(item.date)}>查看这天的对账</a>
         </li>)}</ul>}
-        {panel?.kind === 'search' && <ReportSearch key={periodKey} from={start} to={to} book={book} modelAvailable={modelAvailable}
+        {panel?.kind === 'search' && <ReportSearch key={periodKey} from={start} to={to} book={book} monday={monday ?? true} modelAvailable={modelAvailable}
           goals={goals} categories={activity.groups} groupNames={activity.groupNames} />}
         {panel?.kind === 'draft' && <ReportDraft facts={draftFacts} />}
         {panel?.kind === 'risks' && <>

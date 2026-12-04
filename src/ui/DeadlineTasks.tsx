@@ -20,11 +20,12 @@ function deadlineLabel(remaining: number): string {
 
 interface Props {
   calendarDate: string;
+  ledgerDate: string;
   onCreate: () => void;
   onPlan?: (task: TaskRow) => Promise<void>;
 }
 
-export function DeadlineTasks({ calendarDate, onCreate, onPlan }: Props) {
+export function DeadlineTasks({ calendarDate, ledgerDate, onCreate, onPlan }: Props) {
   const [showAll, setShowAll] = useState(false);
   const [editing, setEditing] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
@@ -49,7 +50,7 @@ export function DeadlineTasks({ calendarDate, onCreate, onPlan }: Props) {
 
   function complete(task: DeadlineTask, date: string | null) {
     return act(task.id, async () => {
-      const change = await runAction(() => finishDeadlineTask(task.id, date));
+      const change = await runAction(() => finishDeadlineTask(task.id, date, ledgerDate));
       if (change) await undoable(date ? '已完成「' + task.title + '」' : '已恢复待完成', change.revert);
     });
   }

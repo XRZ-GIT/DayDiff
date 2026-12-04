@@ -140,7 +140,7 @@ describe('合并与日预算（PRD §5.5）', () => {
     expect(rs.items[0].merged).toEqual(['overdue_shift']);
   });
   it('超过 8 条 → 截到 8 条并补一条摘要，其余不许悄悄丢', () => {
-    const rs = run({ now: '10:20', slots: mk(10) });
+    const rs = run({ now: '09:20', slots: mk(10) });
     expect(pick(rs.items, 'plan_start')).toHaveLength(8);
     expect(rs.dropped).toBe(2);
     const ov = pick(rs.items, 'overflow')[0];
@@ -148,7 +148,7 @@ describe('合并与日预算（PRD §5.5）', () => {
     expect(ov.rule_id).toBe('overflow:-');
   });
   it('上限调成 1：留最高优先级那条，其余转摘要', () => {
-    const rs = run({ now: '10:20', slots: mk(3), settings: { daily_cap: 1 } });
+    const rs = run({ now: '09:20', slots: mk(3), settings: { daily_cap: 1 } });
     expect(rs.items).toHaveLength(2);
     expect(rs.dropped).toBe(2);
   });

@@ -11,13 +11,14 @@ import { RoutinesPage } from './pages/Routines';
 import { ReconcilePage } from './pages/Reconcile';
 import { ensureSettings } from './db/db';
 import { primeCutHour, todayLedger } from './db/day';
+import { rolloverYesterday } from './db/diff';
 import { primeAlarms } from './ui/alarm';
 import { isAndroid } from './core/native';
 import { seedDemo } from './db/demo';
 import { ensureDetectors } from './db/insight';
 import { ensureReminders } from './db/notify';
 import { installKb } from './kb/loader';
-import { ToastHost, toast } from './ui/toast';
+import { settlementToast, ToastHost, toast } from './ui/toast';
 import { LoadError, Skeleton } from './ui/bits';
 import { invalidate, useDayBook, useLive, useLiveVersion } from './ui/live';
 import { useHash } from './ui/route';
@@ -97,6 +98,12 @@ export function App() {
     await primeCutHour();
     return true;
   }, [], false);
+  useEffect(() => {
+    if (!booted || bootError) return;
+    void rolloverYesterday(book)
+      .then(rollover => { if (rollover) settlementToast('昨天的未完成事项已续排', rollover); })
+      .catch(console.error);
+  }, [book, booted, bootError]);
   const revision = useLiveVersion();
   useEffect(() => {
     if (!booted || bootError || !isAndroid()) return;

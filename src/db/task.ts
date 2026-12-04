@@ -136,31 +136,38 @@ export async function saveDeadlineTask(selection: { id: string } | NewTask, due:
   }) };
 }
 
-export function finishDeadlineTask(id: string, date: string | null) {
-  if (date !== null && !isValidDate(date)) return Promise.resolve(null);
+export function finishDeadlineTask(id: string, date: string | null, book = date) {
+  if (date !== null && (!isValidDate(date) || book !== null && !isValidDate(book))) return Promise.resolve(null);
   return updateDeadline(id, task => {
     if (!task.deadline_tracked || (task.deadline_completed_on ?? null) === date) return null;
-    const { deadline_completed_on: _completed, ...open } = task;
-    return date ? { ...task, deadline_completed_on: date } : open;
+    const { deadline_completed_on, deadline_completed_ledger, ...open } = task;
+    return date ? { ...open, deadline_completed_on: date, ...(book && book !== date ? { deadline_completed_ledger: book } : {}) } : open;
   });
 }
 
 async function updateDeadline(id: string, change: (task: TaskRow) => TaskRow | null) {
-  const result = await transact(['task'], 'readwrite', async tx => {
+  const stores = ['task', 'plan_slot', 'diff_report'] as const;
+  const result = await transact([...stores], 'readwrite', async tx => {
     const tasks = tx.objectStore('task');
     const before = await tasks.get(id);
     const updated = before && change(before);
     if (!before || !updated) return null;
     const row = { ...updated, updated_at: new Date().toISOString() };
     await tasks.put(row);
-    return { before, row };
+    const dates = before.deadline_completed_on !== row.deadline_completed_on
+      ? (await tx.objectStore('plan_slot').index('by_task').getAll(id)).map(slot => slot.date) : [];
+    await markReportsChanged(tx, ...dates);
+    return { before, row, dates };
   });
   if (!result) return null;
-  const { before, row } = result;
-  return { row, revert: () => transact(['task'], 'readwrite', async tx => {
+  const { before, row, dates } = result;
+  return { row, revert: () => transact([...stores], 'readwrite', async tx => {
     const tasks = tx.objectStore('task');
     const current = await tasks.get(id);
-    if (JSON.stringify(current) === JSON.stringify(row)) await tasks.put(before);
+    if (JSON.stringify(current) !== JSON.stringify(row)) return;
+    await tasks.put(before);
+    if (dates.length) await markReportsChanged(tx, ...dates,
+      ...(await tx.objectStore('plan_slot').index('by_task').getAll(id)).map(slot => slot.date));
   }) };
 }
 

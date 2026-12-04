@@ -63,7 +63,7 @@ async function sync(): Promise<NextReminder> {
     ['done', 'overrun', 'early', 'excluded', 'dropped'].includes(row.bucket)).map(row => row.plan_slot_id));
   const plans = candidates.flatMap(slot => {
     const task = slot.task_id ? taskById.get(slot.task_id) : undefined;
-    return resolved.has(slot.id) || task?.state === 'done' || task?.state === 'dropped'
+    return resolved.has(slot.id) || task?.deadline_completed_on || task?.state === 'done' || task?.state === 'dropped'
       ? [] : [{ slot, title: task?.title ?? '打开今日计划查看' }];
   });
   const revisionBySlot = new Map(plans.map(({ slot }) => [slot.id, slot.reminder_revision]));

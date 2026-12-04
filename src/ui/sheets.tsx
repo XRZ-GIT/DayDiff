@@ -17,6 +17,8 @@ import { descOfItem, DescEdit, editDesc, rule } from './JudgeCard';
 import { all, del } from '../db/db';
 import type { TaskRow } from '../types';
 import { addDays, dayWord, formatDuration, parseHM, toHM } from '../core/date';
+import { isPlanDone } from '../core/plan';
+import { bucketLabel } from './TimeAxis';
 import { Sheet } from './sheet';
 import { toast, undoable } from './toast';
 import { runAction, useLive } from './live';
@@ -232,15 +234,14 @@ export function BlockSheet({ open, block, date, cutHour, running, settled, onClo
 
   return (
     <Sheet open={open} title={block.title} hint={hintOf(block)} onClose={onClose}>
-      {!ahead && block.item && (
-        <div className="group">
-          <p className="meta group__title">这件事今天算哪种</p>
-          <div className="row wrap gap8">
-            <button className="btn btn--sm" onClick={() => judge(block, date, 'done', onClose)}>做了</button>
-            <button className="btn btn--sm" aria-pressed={block.item.bucket === 'partial'} onClick={() => judge(block, date, 'partial', onClose)}>没做完</button>
-            <button className="btn btn--sm" onClick={() => judge(block, date, 'missed', onClose)}>没做</button>
-            <button className="btn btn--sm btn--quiet" title="从完成率的分母里拿掉，不算跳过" onClick={() => judge(block, date, 'excluded', onClose)}>这次不算</button>
-          </div>
+      {!ahead && block.kind === 'plan' && block.item && (
+        <div className="row wrap gap8">
+          <span className="meta">{bucketLabel(block.item.bucket)}</span>
+          {!isPlanDone(block.item.bucket) && <button className="btn btn--sm btn--quiet" type="button" onClick={async () => {
+            if (!block.item) return;
+            await rule(block.item, date, 'done');
+            onClose();
+          }}>做了</button>}
         </div>
       )}
 
@@ -366,19 +367,14 @@ export function BlockSheet({ open, block, date, cutHour, running, settled, onClo
           <p className="meta group__title">固定日程</p>
           <div className="row wrap gap8">
             <button className="btn btn--sm" onClick={() => act(async () => cancelInstance(date, block.id.split(':')[2]), '今天这一次停开了')}>这次停开</button>
-            <button className="btn btn--sm" onClick={() => act(async () => moveInstance(block.id.split(':')[2], date, addDays(date, 1)), '已改到明天同一时段')}>改到明天</button>
+            <button className="btn btn--sm" onClick={() => void act(() => moveInstance(block.id.split(':')[2], date, addDays(date, 1)), '已改到明天同一时段')
+              .catch(error => toast(error instanceof Error ? error.message : '这次没有改期。'))}>改到明天</button>
           </div>
           <p className="meta">只动今天，不改规律。</p>
         </div>
       )}
     </Sheet>
   );
-}
-
-async function judge(block: DayBlock, date: string, state: Parameters<typeof rule>[2], onClose: () => void) {
-  if (!block.item) return;
-  await runAction(() => rule(block.item!, date, state));
-  onClose();
 }
 
 function hintOf(b: DayBlock): string {

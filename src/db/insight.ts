@@ -13,7 +13,7 @@ import { MIN_DAYS, detectAll } from '../core/detect';
 import { completionRate } from '../core/reconcile';
 import { addDays, rangeDates, weekStart } from '../core/date';
 import { fp } from '../core/normalize';
-import { get, all, put } from './db';
+import { get, all, put, weekStartsOnMonday } from './db';
 import { materializeBucket, previewDay, rangeReports, reportItems } from './diff';
 
 /** 首发启用的 6 条（§7 detector 表注释）；§1.3 的实验池登记但 enabled=0，不进首发 */
@@ -196,10 +196,10 @@ export async function aspectLabels(): Promise<Map<string, string>> {
 }
 
 /** 分析窗口。结束日超过 capDate（一般传今天）就截断——本周还没过完，覆盖率不该按 7 天算 */
-export function windowFor(scope: Scope, ref: string, capDate?: string): { start: string; end: string } {
+export function windowFor(scope: Scope, ref: string, capDate?: string, monday = true): { start: string; end: string } {
   const raw = (() => {
     if (scope === 'day') return { start: ref, end: ref };
-    if (scope === 'week') { const s = weekStart(ref); return { start: s, end: addDays(s, 6) }; }
+    if (scope === 'week') { const s = weekStart(ref, monday); return { start: s, end: addDays(s, 6) }; }
     if (scope === 'month') {
       const s = ref.slice(0, 7) + '-01';
       const [y, m] = [Number(ref.slice(0, 4)), Number(ref.slice(5, 7))];
@@ -342,8 +342,8 @@ export async function runWindow(scope: Scope, start: string, end: string): Promi
 }
 
 /** 增量：游标已经覆盖到窗口末尾、且桶指纹没变 → 一次计算都不做，只把库里的行交出去 */
-export async function ensureAnalysis(scope: Scope, ref: string, capDate?: string): Promise<RunResult> {
-  const { start, end } = windowFor(scope, ref, capDate);
+export async function ensureAnalysis(scope: Scope, ref: string, capDate?: string, monday?: boolean): Promise<RunResult> {
+  const { start, end } = windowFor(scope, ref, capDate, monday ?? await weekStartsOnMonday());
   const [state, bucket] = await Promise.all([get('analysis_state', scope), get('metric_bucket', [scope, start])]);
   if (state?.analyzed_through && state.analyzed_through >= end && bucket && state.last_fp === bucket.fp_l0) {
     const [rows, data] = await Promise.all([all('insight'), windowData(scope, start, end)]);

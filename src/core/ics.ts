@@ -77,7 +77,9 @@ export function buildIcs(events: FeedEvent[], meta: { name?: string; now?: Date 
     lines.push('UID:' + e.uid);
     lines.push('DTSTAMP:' + dt);
     lines.push('DTSTART:' + icsStamp(e.date, e.start_time));
-    lines.push('DTEND:' + icsStamp(e.date, e.end_time));
+    const start = icsStamp(e.date, e.start_time);
+    const end = icsStamp(e.date, e.end_time);
+    lines.push('DTEND:' + (end <= start ? icsStamp(addDays(e.date, 1), e.end_time) : end));
     lines.push('SUMMARY:' + escText(e.title));
     if (e.location) lines.push('LOCATION:' + escText(e.location));
     if (e.rrule) lines.push('RRULE:' + e.rrule.replace(/^RRULE:/, ''));

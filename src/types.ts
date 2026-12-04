@@ -57,6 +57,8 @@ export interface TaskRow {
   due_date: IsoDate | null;
   deadline_tracked?: boolean;
   deadline_completed_on?: IsoDate;
+  /** 只有墙上日期和账本日不同才记录，旧数据沿用完成日期。 */
+  deadline_completed_ledger?: IsoDate;
   routine_id: string | null;
   parent_id: string | null;
   origin: 'manual' | 'voice' | 'ai_split' | 'calendar';
@@ -81,6 +83,8 @@ export interface PlanSlotRow {
   shifted_from_id?: string;
   /** 原排期保留作对账凭据，只有明确撤销顺延才重新激活。 */
   shifted_to_date?: IsoDate;
+  /** 结账后续排保留原日的实际结果。 */
+  shifted_after_close?: true;
   date: IsoDate;
   task_id: string | null;
   /** 由哪条日常展开出来的（source='routine' 时才有）：底图还是自主日常，靠它查 category */
@@ -169,6 +173,7 @@ export interface DiffReportRow {
   metrics_json: string;
   narrative: string | null;
   confirmed_at: string | null;
+  rollover_checked?: true;
   needs_recompute?: true;
   change_seq?: number;
   snapshot_fp?: string;

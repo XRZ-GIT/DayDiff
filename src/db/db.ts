@@ -234,6 +234,10 @@ export async function settingGet(key: string): Promise<string | null> {
   return row ? row.value : null;
 }
 
+export async function weekStartsOnMonday(): Promise<boolean> {
+  return await settingGet('week_starts_on_monday') !== '0';
+}
+
 export async function settingSet(key: string, value: string): Promise<void> {
   await put('setting', { key, value });
 }

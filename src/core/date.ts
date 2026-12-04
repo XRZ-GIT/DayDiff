@@ -163,8 +163,8 @@ export function addMonths(date: string, amount: number): string {
 }
 
 /** 某一档的桶起点：日就是自己、周退到周一、月退到 1 号、年退到 1/1 */
-export const bucketStartFor = (scope: string, date: string): string =>
-  scope === 'day' ? date : scope === 'week' ? weekStart(date) : scope === 'month' ? monthStart(date) : yearStart(date);
+export const bucketStartFor = (scope: string, date: string, monday = true): string =>
+  scope === 'day' ? date : scope === 'week' ? weekStart(date, monday) : scope === 'month' ? monthStart(date) : yearStart(date);
 
 export function rangeDates(from: string, to: string): string[] {
   assertDate(from, 'from');
@@ -196,6 +196,13 @@ export function spanOf(record: { start_time: string; end_time: string }, cutHour
   const rawEnd = offsetOfMinute(parseHM(record.end_time), cutHour);
   const end = rawEnd <= start ? rawEnd + MINUTES_PER_DAY : rawEnd;
   return { start, end, minutes: Math.max(0, end - start) };
+}
+
+/** 账本内偏移换回实际本地钟点，包含跨零点、跨日切的排期。 */
+export function ledgerClockAt(date: string, offset: number, cutHour: number): Date {
+  const result = new Date(date + 'T00:00:00');
+  result.setMinutes(offset + cutHour * 60);
+  return result;
 }
 
 export function overlapMinutes(a: Span, b: Span): number {

@@ -16,6 +16,8 @@ const TEXT_LIMIT = 400;
 const NO_SUGGESTION = 'none';
 const SUGGESTION_TIMEOUT_MS = 6_000;
 const modelKeys = () => IDBKeyRange.bound('llm_', 'llm_\uffff');
+const RESERVATIONS = 'llm_budget_reservations';
+const UNITS_PER_MS = 0.006; // 每个单位是 0.0001 元。
 
 type ModelShape = 'openai' | 'anthropic' | 'gemini' | 'custom';
 interface LlmProvider { id: string; label: string; shape: ModelShape; url: string; model: string }
@@ -127,14 +129,46 @@ export async function clearLlmTrace(): Promise<void> {
 type ModelJob = 'j1-aspect' | 'j2-same-task' | 'report-group' | 'report-review' | 'report-query' | 'report-draft' | 'report-organize';
 type ModelJobInput = { job: ModelJob; purpose: Purpose; text: string; vocab: readonly string[]; instruction: string };
 
-async function recordRequest(config: ModelConfig, purpose: Purpose, ms: number, ok: boolean): Promise<void> {
-  const cny = Math.round((ms / 1000) * 0.0006 * 1e4) / 1e4;
+type Reservation = { id: string; units: number; expires: number };
+
+function readReservations(raw: string | undefined): Reservation[] {
+  try {
+    const rows = JSON.parse(raw ?? '[]') as Reservation[];
+    return rows.filter(row => typeof row?.id === 'string' && Number.isFinite(row.units) && row.units > 0 && row.expires > Date.now());
+  } catch { return []; }
+}
+
+async function reserveBudget(maxMs: number) {
+  return transact(['setting'], 'readwrite', async tx => {
+    const store = tx.objectStore('setting');
+    const rows = Object.fromEntries((await store.getAll(modelKeys())).map(row => [row.key, row.value]));
+    const config = getConfig(rows);
+    if (!config.url) return null;
+    const pending = readReservations(rows[RESERVATIONS]);
+    const available = Math.floor(config.budget * 1e4 + 1e-8) - Math.round(nonnegative(rows.llm_spent_cny, 0) * 1e4) -
+      pending.reduce((sum, row) => sum + row.units, 0);
+    if (available <= 0) return null;
+    const units = Math.min(available, Math.ceil(maxMs * UNITS_PER_MS));
+    const timeout = Math.min(maxMs, Math.floor(units / UNITS_PER_MS));
+    const id = Date.now().toString(36) + Math.random().toString(36).slice(2);
+    await store.put({ key: RESERVATIONS, value: JSON.stringify([...pending, { id, units, expires: Date.now() + timeout + 60_000 }]) });
+    return { config, id, units, timeout };
+  });
+}
+
+async function recordRequest(reservation: NonNullable<Awaited<ReturnType<typeof reserveBudget>>>, purpose: Purpose, ms: number, ok: boolean): Promise<void> {
+  const { config, id, units } = reservation;
   await transact(['setting'], 'readwrite', async tx => {
     const store = tx.objectStore('setting');
+    const pending = readReservations((await store.get(RESERVATIONS))?.value);
+    await store.put({ key: RESERVATIONS, value: JSON.stringify(pending.filter(row => row.id !== id)) });
+    if (!pending.some(row => row.id === id)) return;
     const configured = getConfig(Object.fromEntries((await store.getAll(modelKeys())).map(row => [row.key, row.value])));
     if (config.url !== configured.url || config.providerId !== configured.providerId || config.model !== configured.model || config.key !== configured.key) return;
     const entries = readHistory((await store.get('llm_trace'))?.value);
     const spent = nonnegative((await store.get('llm_spent_cny'))?.value, 0);
+    const cny = Math.max(0, Math.min(Math.round(ms * UNITS_PER_MS), units,
+      Math.floor(configured.budget * 1e4 + 1e-8) - Math.round(spent * 1e4))) / 1e4;
     entries.push({ at: new Date().toISOString(), purpose, provider: providerById(config.providerId)?.label ?? '自定义端点', model: config.model, ms, cny, ok });
     await store.put({ key: 'llm_trace', value: JSON.stringify(entries.slice(-20)) });
     await store.put({ key: 'llm_spent_cny', value: String(Math.round((spent + cny) * 1e4) / 1e4) });
@@ -185,12 +219,13 @@ async function responseLabel(shape: ModelShape, response: Response, structured: 
 }
 
 async function requestSuggestion(input: ModelJobInput): Promise<string | null> {
-  const config = await getModelSettings();
-  if (!config.url || config.spent >= config.budget) return null;
+  const structured = input.job === 'report-organize';
+  const reservation = await reserveBudget(input.job === 'report-draft' || structured ? 15000 : SUGGESTION_TIMEOUT_MS);
+  if (!reservation) return null;
+  const { config, timeout } = reservation;
   const request = requestParts(config, input);
   const controller = new AbortController();
-  const structured = input.job === 'report-organize';
-  const timer = setTimeout(() => controller.abort(), input.job === 'report-draft' || structured ? 15000 : SUGGESTION_TIMEOUT_MS);
+  const timer = setTimeout(() => controller.abort(), timeout);
   const start = Date.now();
   let answer: string | undefined;
   try {
@@ -208,7 +243,7 @@ async function requestSuggestion(input: ModelJobInput): Promise<string | null> {
   } finally {
     clearTimeout(timer);
   }
-  await recordRequest(config, input.purpose, Date.now() - start, !!answer).catch(() => {});
+  await recordRequest(reservation, input.purpose, Date.now() - start, !!answer).catch(() => {});
   return answer ?? null;
 }
 

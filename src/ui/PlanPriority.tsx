@@ -1,4 +1,5 @@
 import type { PlanPriority, PlanSlotRow } from '../types';
+import { RotateCw } from 'lucide-react';
 import { nowMinutes, toHM } from '../core/date';
 import { setPlanPriority, setPlanReminder } from '../db/task';
 import { isAndroid } from '../core/native';
@@ -6,9 +7,6 @@ import { runAction } from './live';
 import { toast, undoable } from './toast';
 
 const LABELS: Record<PlanPriority, string> = { must: '必须做', important: '重要', normal: '普通' };
-const RANK: Record<PlanPriority, number> = { must: 0, important: 1, normal: 2 };
-
-export const priorityRank = (slot: Pick<PlanSlotRow, 'priority'>): number => RANK[slot.priority ?? 'normal'] ?? RANK.normal;
 
 export function PriorityMark({ priority }: { priority?: PlanPriority }) {
   return priority === 'must' || priority === 'important'
@@ -17,6 +15,10 @@ export function PriorityMark({ priority }: { priority?: PlanPriority }) {
 
 export function MissMark({ count = 0 }: { count?: number }) {
   return count >= 2 ? <span className="chip chip-sm repeat-miss">已 {count} 次没做</span> : null;
+}
+
+export function ShiftMark({ count = 0 }: { count?: number }) {
+  return count >= 2 ? <span className="chip chip-sm repeat-shift"><RotateCw size={12} aria-hidden="true" />顺延 {count} 次</span> : null;
 }
 
 export function PriorityField({ value, onChange, disabled }: {

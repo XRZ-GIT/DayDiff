@@ -9,7 +9,7 @@
  *    而我拿 `at > now` 去筛未来——**已经到点的才被返回，未来的根本不在这批里**，
  *    结果一条也不会发。正确做法是每分钟扫一次、按 rule_id 当天只发一次。
  */
-import { todayISO } from '../core/date';
+import { dayKeyFor } from '../core/date';
 import { openReminders, type ReminderItem } from '../db/notify';
 import { isAndroid, isNative, nativeAsk, nativeCheck, nativeNotify } from '../core/native';
 import { MUST_NOTIFY_SETTING } from '../core/mustNotify';
@@ -69,7 +69,7 @@ const readFired = (date: string, ids: string[]): Set<string> => {
 export async function primeAlarms(now = new Date()): Promise<number> {
   if (isNative() && nativePerm === null) nativePerm = await nativeCheck();
   if (notifyState() !== 'granted') return 0;
-  const date = todayISO();
+  const date = dayKeyFor(now, Number(await settingGet('day_cut_hour') ?? '4'));
   const hm = String(now.getHours()).padStart(2, '0') + ':' + String(now.getMinutes()).padStart(2, '0');
   let items = await openReminders(date, hm);
   if (isAndroid() && (await settingGet(MUST_NOTIFY_SETTING)) === '1') {

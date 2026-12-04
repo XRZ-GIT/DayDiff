@@ -5,6 +5,7 @@
 import { useEffect, useState } from 'react';
 import { Undo2 } from 'lucide-react';
 import { invalidate } from './live';
+import type { DaySettle } from '../db/diff';
 
 export interface ToastAction { label: string; run: () => void | Promise<void> }
 export interface ToastItem { id: number; text: string; action?: ToastAction }
@@ -34,6 +35,19 @@ export async function undoable(text: string, revert: () => Promise<void>): Promi
   toast(text, {
     label: '撤销',
     run: async () => { await revert(); invalidate(); },
+  });
+}
+
+export function settlementToast(text: string, rollover?: DaySettle['rollover']): void {
+  if (!rollover) { toast(text); return; }
+  invalidate();
+  toast(text + ' · ' + rollover.count + ' 件顺延到 ' + rollover.date.slice(5).replace('-', '/'), {
+    label: '撤销顺延',
+    run: async () => {
+      try { await rollover.revert(); }
+      catch { toast('这次未能撤销，请核对下一天的清单。'); }
+      finally { invalidate(); }
+    },
   });
 }
 

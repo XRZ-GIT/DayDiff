@@ -197,7 +197,7 @@ export function matchDay(
   // 步 3：仅时间重叠，且该 log 没关联 task → 「你可能在做这件事」，进待确认
   // 置信一律压在自动定案线以下：重叠率再高也只是猜（时段是物理上的巧合，不是你在做这件事的证据）
   for (const slot of slots) {
-    if (!slot.start_time || shiftedSlots.has(slot.id)) continue;
+    if (!slot.start_time || (shiftedSlots.has(slot.id) && !slot.shifted_after_close)) continue;
     for (const e of pool) {
       if (e.taken || e.log.task_id || !e.log.start_time) continue;
       const t = timeMatch(slot, e.log);
@@ -314,6 +314,7 @@ function classifyPlan(
   ctx: EvidenceCtx,
   shiftedTo?: string,
   deferRoutineMisses?: boolean,
+  deadlineReceipt = false,
 ): DiffItem {
   const planned = planMinutes(slot);
   const logs = hit?.logs ?? [];
@@ -344,13 +345,21 @@ function classifyPlan(
       evidence: [{ signal: 'explicit_confirm', strength: 'strong', value: 1, note: '你判定：' + (RULED[state] ?? state) }],
       reason: '已由你判定，不再推断' };
   }
-  if (shiftedTo) {
+  if (shiftedTo && !slot.shifted_after_close) {
     const reason = '已顺延到 ' + shiftedTo;
     return { ...base, bucket: 'shifted', outcome: 'shifted', confidence: 1,
       evidence: [{ signal: 'reschedule', strength: 'strong', value: 1, note: reason }], reason };
   }
   if (task?.state === 'dropped') {
     return { ...base, bucket: 'dropped', outcome: 'dropped', confidence: 1, evidence: [{ signal: 'task_dropped', strength: 'strong', value: 1, note: '你把这件事标成了不做了' }], reason: '主动放弃，进「一直没完成」，不算遗漏' };
+  }
+
+  const completedOn = task?.deadline_completed_ledger ?? task?.deadline_completed_on;
+  if (completedOn && slot.date >= completedOn && (deadlineReceipt || !hit || hit.conf < CONFIRM_CONFIDENCE)) {
+    const state = deadlineReceipt ? 'done' : 'excluded';
+    const reason = state === 'done' ? '已在截止事项里标记完成' : '截止事项已完成，这条排期不再计入';
+    return { ...base, bucket: state, outcome: state, confidence: 1,
+      evidence: [{ signal: 'explicit_confirm', strength: 'strong', value: 1, note: reason }], reason };
   }
 
   if (hit && hit.conf >= CONFIRM_CONFIDENCE) {
@@ -552,6 +561,19 @@ export function reconcileDay(input: ReconcileInput): ReconcileResult {
   const active = planSlots.filter(slot => !shiftedSlots.has(slot.id));
   const moved = planSlots.filter(slot => shiftedSlots.has(slot.id));
   const { bySlot, restLogs } = matchDay([...active, ...moved], freeLogs, taskOf, shiftedSlots);
+  const deadlineReceipts = new Map<string, { id: string; rank: number; start: string }>();
+  for (const slot of active) {
+    const task = taskOf(slot.task_id);
+    if (!task || (task.deadline_completed_ledger ?? task.deadline_completed_on) !== slot.date) continue;
+    const ruled = ruledBy.get(slot.id);
+    const explicit = ruled?.decided_by === 'user' && ruled.state !== 'unknown';
+    const rank = explicit ? (ruled.state === 'done' || ruled.state === 'done_inferred' ? 2 : -1) : bySlot.get(slot.id)?.conf ?? 0;
+    const start = slot.start_time ?? '99:99';
+    const previous = deadlineReceipts.get(task.id);
+    if (rank >= 0 && (!previous || rank > previous.rank || rank === previous.rank && start < previous.start)) {
+      deadlineReceipts.set(task.id, { id: slot.id, rank, start });
+    }
+  }
   const items = planSlots.map(slot => classifyPlan(slot, bySlot.get(slot.id), taskOf(slot.task_id), ruledBy.get(slot.id), {
     date: input.date,
     task: taskOf(slot.task_id),
@@ -561,7 +583,7 @@ export function reconcileDay(input: ReconcileInput): ReconcileResult {
     lowDensity,
     logCnt: input.logs.length,
     medianLogCnt: median,
-  }, shiftedSlots.get(slot.id), input.deferRoutineMisses));
+  }, shiftedSlots.get(slot.id), input.deferRoutineMisses, deadlineReceipts.get(slot.task_id ?? '')?.id === slot.id));
   const unplanned = restLogs.map(log => unplannedItem(log, taskOf(log.task_id)));
   const metrics = dayMetrics(items, unplanned, baselineSlots, baselineLogs, input.logs,
     new Set(planSlots.filter(s => s.source === 'routine').map(s => s.id)));

@@ -12,10 +12,11 @@ import { expandRoutine } from '../core/routine';
 import type { ReminderCtx, ReminderDraft, ReminderInstance, ReminderInsight, ReminderSettings, ReminderSlot, ReminderVague } from '../core/reminder';
 import { DEFAULT_REMINDER_SETTINGS, REMINDER_RULES, dueReminders, softenForVague } from '../core/reminder';
 import { all, byIndex, get, put, settingGet, transact } from './db';
-import { previewDay, reportItems } from './diff';
+import { pendingRulings, previewDay } from './diff';
+import { PLAN_CHECK_DEFERRED } from '../core/plan';
 
 /** 周日是一周的最后一天（week_starts_on_monday=1 时），周报只在它那天发 */
-const weekEnd = (d: IsoDate) => new Date(Date.parse(weekStart(d, true) + 'T00:00:00Z') + 6 * 86400000).toISOString().slice(0, 10);
+const weekEnd = (d: IsoDate, monday: boolean) => new Date(Date.parse(weekStart(d, monday) + 'T00:00:00Z') + 6 * 86400000).toISOString().slice(0, 10);
 
 /** 硬约：上课/会议/约/面试/考试——提前量翻倍（PRD §5.5），错过一次的代价不是一次拖延 */
 const HARD_RE = /上课|课$|会议|例会|约|面试|考试|答辩/;
@@ -80,25 +81,27 @@ async function todayInstances(date: string): Promise<ReminderInstance[]> {
 
 /** 当天计划块 + 任务字段 + 有没有对应实录/结局，凑成提醒判据要的输入形状 */
 async function todaySlots(date: string): Promise<ReminderSlot[]> {
-  const [slots, later, tasks, logs, outcomes] = await Promise.all([
+  const [slots, later, tasks, logs, outcomes, deferred] = await Promise.all([
     byIndex('plan_slot', 'by_date', date), byIndex('plan_slot', 'by_date', IDBKeyRange.lowerBound(date, true)),
-    all('task'), byIndex('log_entry', 'by_date', date), all('outcome'),
+    all('task'), byIndex('log_entry', 'by_date', date), all('outcome'), deferredPlanChecks(date),
   ]);
   const moved = new Set(later.map(slot => slot.shifted_from_id));
   const byTask = new Map((tasks as TaskRow[]).map(t => [t.id, t]));
   const logged = new Set((logs as LogEntryRow[]).filter(l => l.task_id).map(l => l.task_id as string));
-  const settled = new Map((outcomes as { plan_slot_id: string; state: string }[]).map(o => [o.plan_slot_id, o.state]));
+  const decisions = new Map(outcomes.map(outcome => [outcome.plan_slot_id, outcome]));
   const out: ReminderSlot[] = [];
   for (const s of slots as PlanSlotRow[]) {
     if (!s.task_id || s.shifted_to_date || moved.has(s.id)) continue;
     const t = byTask.get(s.task_id);
-    if (!t || t.state === 'done' || t.state === 'dropped') continue;
-    const st = settled.get(s.id);
+    if (!t || t.deadline_completed_on || t.state === 'done' || t.state === 'dropped') continue;
+    const decision = decisions.get(s.id);
+    const st = decision?.state;
     out.push({
       id: s.id, task_id: t.id, title: t.title,
       start_time: s.start_time, end_time: s.end_time, planned_mode: s.planned_mode,
       minutes: s.minutes, due_date: t.due_date, shift_count: t.shift_count, state: t.state,
       has_log: logged.has(t.id), done: st === 'done' || st === 'done_inferred',
+      skip_start: deferred.has(s.id) || (decision?.decided_by === 'user' && st !== 'unknown'),
       concreteness: t.concreteness,
     });
   }
@@ -120,24 +123,24 @@ async function pendingInsights(): Promise<ReminderInsight[]> {
 }
 
 export async function reminderCtxFor(date: IsoDate = todayISO(), now?: string): Promise<ReminderCtx> {
-  const [instances, slots, vague, insights, settings, offRows] = await Promise.all([
+  const [instances, slots, vague, insights, settings, offRows, cut, week] = await Promise.all([
     todayInstances(date), todaySlots(date), vaguePile(date), pendingInsights(), reminderSettings(), all('reminder'),
+    settingGet('day_cut_hour'), settingGet('week_starts_on_monday'),
   ]);
   const report = await get('diff_report', date);
-  const pending = report
-    ? reportItems(report).metrics.unknown_cnt
-    : (await previewDay(date)).metrics.unknown_cnt;
+  const pending = report?.confirmed_at ? 0 : pendingRulings(await previewDay(date), { includeInferredMisses: true }).length;
   const nowHm = now ?? new Date().toTimeString().slice(0, 5);
   return {
     date,
     now: nowHm,
+    cut_hour: Number(cut ?? '4'),
     settings,
     instances,
     slots,
     vague,
     insights,
     report: { confirmed_at: report?.confirmed_at ?? null, pending_cnt: pending },
-    is_week_end: date === weekEnd(date),
+    is_week_end: date === weekEnd(date, week !== '0'),
     off: (offRows as ReminderRow[]).filter(r => r.enabled === 0).map(r => r.id),
   };
 }
@@ -189,7 +192,35 @@ async function markInsightDelivered(id: string): Promise<void> {
 }
 
 export async function listFires(date: IsoDate): Promise<ReminderFireRow[]> {
-  return (await byIndex('reminder_fire', 'by_date', date)) as ReminderFireRow[];
+  return (await byIndex('reminder_fire', 'by_date', date)).filter(row => !row.rule_id.startsWith(PLAN_CHECK_DEFERRED));
+}
+
+export async function deferredPlanChecks(date: IsoDate): Promise<Set<string>> {
+  const rows = await byIndex('reminder_fire', 'by_date', date);
+  return new Set(rows.filter(row => row.ack && row.rule_id.startsWith(PLAN_CHECK_DEFERRED))
+    .map(row => row.rule_id.slice(PLAN_CHECK_DEFERRED.length)));
+}
+
+export async function deferPlanCheck(date: IsoDate, slotId: string): Promise<() => Promise<void>> {
+  const rule_id = PLAN_CHECK_DEFERRED + slotId;
+  const key: [string, IsoDate] = [rule_id, date];
+  const tick = new Date().toISOString();
+  const change = await transact(['reminder_fire'], 'readwrite', async tx => {
+    const store = tx.objectStore('reminder_fire');
+    const current = await store.get(key);
+    if (current?.ack) return null;
+    await store.put({ rule_id, fire_date: date, fired_at: tick, ack: 1 });
+    return { current };
+  });
+  return async () => {
+    if (!change) return;
+    await transact(['reminder_fire'], 'readwrite', async tx => {
+      const store = tx.objectStore('reminder_fire');
+      if ((await store.get(key))?.fired_at !== tick) return;
+      if (change.current) await store.put(change.current);
+      else await store.delete(key);
+    });
+  };
 }
 
 /** 逐条处置（design §2：提醒不许有「全部已读」这种把判定抹平的按钮） */

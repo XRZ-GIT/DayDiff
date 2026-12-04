@@ -108,7 +108,7 @@ const STATUS_LABEL: Record<ReportIntent['status'], string> = {
 
 type Search = { from: string; to: string; keyword: string; status: ReportIntent['status'] };
 
-function datesForIntent(range: ReportIntent['range'], from: string, to: string, book: string) {
+function datesForIntent(range: ReportIntent['range'], from: string, to: string, book: string, monday: boolean) {
   if (range === 'selected') return { from, to };
   if (range === 'today' || range === 'yesterday') {
     const date = range === 'today' ? book : addDays(book, -1);
@@ -116,7 +116,7 @@ function datesForIntent(range: ReportIntent['range'], from: string, to: string, 
   }
   const scope = range.endsWith('week') ? 'week' : range.endsWith('month') ? 'month' : 'year';
   const ref = range.startsWith('this-') ? book : scope === 'week' ? addDays(book, -7) : addMonths(book, scope === 'month' ? -1 : -12);
-  const window = windowFor(scope, ref);
+  const window = windowFor(scope, ref, undefined, monday);
   return { from: window.start, to: window.end > book ? book : window.end };
 }
 
@@ -136,8 +136,8 @@ function filterRecords(rows: ActivityRow[], { status, keyword }: Search, labels:
   )).sort((a, b) => b.date.localeCompare(a.date));
 }
 
-export function ReportSearch({ from, to, book, modelAvailable, goals, categories, groupNames }: {
-  from: string; to: string; book: string; modelAvailable: boolean; goals: readonly ReportGoal[];
+export function ReportSearch({ from, to, book, monday, modelAvailable, goals, categories, groupNames }: {
+  from: string; to: string; book: string; monday: boolean; modelAvailable: boolean; goals: readonly ReportGoal[];
   categories: readonly ActivityGroup[]; groupNames: ReadonlyMap<string, string>;
 }) {
   const [form, setForm] = useState<Search>({ from, to, keyword: '', status: 'all' });
@@ -203,7 +203,7 @@ export function ReportSearch({ from, to, book, modelAvailable, goals, categories
         {reply?.status === 'loading' && <span className="meta">正在识别…</span>}
         {reply?.status === 'empty' && <span className="meta">没有识别到可用条件，可以直接用上面的筛选。</span>}
         {reply?.status === 'ready' && (() => {
-          const dates = datesForIntent(reply.value.range, from, to, book);
+          const dates = datesForIntent(reply.value.range, from, to, book, monday);
           return <>
             <span className="meta">{dates.from} 至 {dates.to} · {STATUS_LABEL[reply.value.status]}</span>
             <button className="btn btn--sm" type="button" onClick={() => search({ ...dates, keyword: form.keyword, status: reply.value.status })}>按此查找</button>
