@@ -80,14 +80,33 @@ export function useDayBook(read: () => string): string {
   const [book, setBook] = useState(read);
   const last = useRef(book);
   useEffect(() => {
-    const t = window.setInterval(() => {
+    const refresh = () => {
+      if (document.visibilityState === 'hidden') return;
       const b = read();
       if (b === last.current) return;
       last.current = b;
       setBook(b);
       invalidate();
-    }, 30_000);
-    return () => window.clearInterval(t);
+    };
+    const t = window.setInterval(refresh, 30_000);
+    window.addEventListener('focus', refresh);
+    document.addEventListener('visibilitychange', refresh);
+    return () => {
+      window.clearInterval(t);
+      window.removeEventListener('focus', refresh);
+      document.removeEventListener('visibilitychange', refresh);
+    };
   }, [read]);
   return book;
+}
+
+/** 回到前台时重新读取系统状态。调用者在卸载时解除两处监听。 */
+export function onForeground(refresh: () => void) {
+  const onVisible = () => { if (!document.hidden) refresh(); };
+  window.addEventListener('focus', onVisible);
+  document.addEventListener('visibilitychange', onVisible);
+  return () => {
+    window.removeEventListener('focus', onVisible);
+    document.removeEventListener('visibilitychange', onVisible);
+  };
 }

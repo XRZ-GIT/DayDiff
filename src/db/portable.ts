@@ -1,6 +1,7 @@
 // 备份与恢复：本地优先的代价是「数据只在这台浏览器的 IndexedDB 里」，所以整体搬走不是加分项，是底线（PRD §2 短板表）。
 // 口径：一个 JSON 装满全部 store，恢复走单个事务——中途 ConstraintError 就整批回滚，不会出现「routine 换了 plan_slot 没换」。
 // CSV/Markdown 报表导出属于 P1（PRD §7），首包路径上不背。
+import { validOptions } from '../core/management';
 import { STORES, STORE_NAMES } from './stores';
 import { all, get, restoreShiftLinks, settingGet, transact, type DayDiffDB, type StoreName } from './db';
 import type { IDBPTransaction } from 'idb';
@@ -8,17 +9,20 @@ import { addDays, dayKeyFor, isValidDate, parseHM, rangeDates } from '../core/da
 import { buildIcs, type FeedEvent } from '../core/ics';
 import { expandRange } from '../core/routine';
 import { ALL_BUCKETS, type DayMetrics } from '../core/reconcile';
-import { isNative, nativeSave } from '../core/native';
-import type { DiffReportRow } from '../types';
+
+import type { ConstraintEventRow, DiffReportRow, LongConstraintRow } from '../types';
+import { constraintRange } from './constraint';
 import { reportItems } from './diff';
 
 /**
  * CSV 出口（feature-gap B1）：时间记录类数据最容易把自己锁死在 App 里，
  * 一份能在 Excel 里打开的原始表，是「数据是你的」这句话的凭据。
- * 一个文件三段（空行分隔），表头全部 ASCII 友好＋中文列名，日期一律 ISO。
+ * 各表用空行分隔，日期一律 ISO。
  */
 export async function buildCsv(from: string, to: string): Promise<string> {
-  const [logs, slots, tasks, reports] = await Promise.all([all('log_entry'), all('plan_slot'), all('task'), all('diff_report')]);
+  const [logs, slots, tasks, reports, constraints] = await Promise.all([
+    all('log_entry'), all('plan_slot'), all('task'), all('diff_report'), constraintRange(from, to),
+  ]);
   const name = new Map(tasks.map(t => [t.id, t.title]));
   const q = (v: unknown): string => '"' + String(v ?? '').replace(/"/g, '""') + '"';
   const line = (xs: unknown[]): string => xs.map(q).join(',');
@@ -45,11 +49,22 @@ export async function buildCsv(from: string, to: string): Promise<string> {
       try { m = JSON.parse(r.metrics_json) as Record<string, number>; } catch { m = {}; }
       out.push(line([r.date, r.planned_min, r.actual_min, m.done_min ?? '', r.unknown_min, m.unplanned_min ?? '', r.confirmed_at ?? '']));
     });
+  if (constraints.rules.length) {
+    out.push('', '# long_constraint', line(['id', 'title', 'start_date', 'end_date']));
+    for (const rule of constraints.rules) out.push(line([rule.id, rule.title, rule.start_date, rule.end_date]));
+  }
+  if (constraints.events.length) {
+    out.push('', '# constraint_event', line(['date', 'occurred_at', 'constraint_id', 'title']));
+    const titles = new Map(constraints.rules.map(rule => [rule.id, rule.title]));
+    for (const event of constraints.events.sort((a, b) => a.date.localeCompare(b.date) || a.occurred_at.localeCompare(b.occurred_at))) {
+      out.push(line([event.date, event.occurred_at, event.constraint_id, titles.get(event.constraint_id)]));
+    }
+  }
   return out.join('\r\n') + '\r\n';
 }
 
 export const SNAPSHOT_APP = 'DayDiff';
-export const SNAPSHOT_VERSION = 1;
+export const SNAPSHOT_VERSION = 2;
 
 export interface Snapshot {
   app: string;
@@ -102,6 +117,9 @@ const REQUIRED_REPORT_METRICS = [
 
 const clock = (value: unknown): boolean => typeof value === 'string' && /^(?:[01]?\d|2[0-3]):[0-5]\d$/.test(value);
 const dateOrEmpty = (value: unknown): boolean => value == null || typeof value === 'string' && isValidDate(value);
+const date = (value: unknown): value is string => typeof value === 'string' && isValidDate(value);
+const instant = (value: unknown): boolean => typeof value === 'string' &&
+  Number.isFinite(Date.parse(value)) && new Date(value).toISOString() === value;
 
 function validateLedgerRows(name: StoreName, rows: readonly unknown[]) {
   if (name === 'diff_report') { validateReportRows(rows); return; }
@@ -115,14 +133,26 @@ function validateLedgerRows(name: StoreName, rows: readonly unknown[]) {
       typeof row.category === 'string' && ['all', 'odd', 'even'].includes(String(row.week_parity)) &&
       dateOrEmpty(row.start_date) && dateOrEmpty(row.end_date) &&
       Array.isArray(row.cancel_dates) && row.cancel_dates.every(day => typeof day === 'string' && isValidDate(day));
-    if (name === 'task') valid = typeof row.title === 'string' && typeof row.state === 'string' &&
+    if (name === 'task') valid = validOptions(row as unknown as import('../types').TaskRow) && typeof row.title === 'string' && typeof row.state === 'string' &&
       typeof row.created_at === 'string' && typeof row.updated_at === 'string' && Number.isFinite(row.shift_count) &&
-      dateOrEmpty(row.due_date) && dateOrEmpty(row.deadline_completed_on) && dateOrEmpty(row.deadline_completed_ledger);
+      dateOrEmpty(row.due_date) && dateOrEmpty(row.deadline_completed_on) && dateOrEmpty(row.deadline_completed_ledger) &&
+      dateOrEmpty(row.recovered_done_on) && dateOrEmpty(row.recovered_through);
     if (name === 'plan_slot' || name === 'log_entry') valid = typeof row.date === 'string' && isValidDate(row.date) &&
       (row.start_time == null || clock(row.start_time)) && (row.end_time == null || clock(row.end_time)) &&
       (name === 'plan_slot' ? row.minutes == null || Number.isFinite(row.minutes) : Number.isFinite(row.minutes));
     if (name === 'setting') valid = typeof row.value === 'string';
+    if (name === 'long_constraint') valid = title && date(row.start_date) && instant(row.started_at) &&
+      (row.end_date === null && row.ended_at === null ||
+        date(row.end_date) && row.end_date >= row.start_date && instant(row.ended_at));
+    if (name === 'constraint_event') valid = typeof row.constraint_id === 'string' && date(row.date) && instant(row.occurred_at);
     if (!valid) throw new Error('备份里的 ' + name + ' 记录有损坏。请换一份原始备份。');
+  }
+}
+
+function validateConstraintLinks(rows: Snapshot['rows']) {
+  const ids = new Set(((rows.long_constraint ?? []) as LongConstraintRow[]).map(rule => rule.id));
+  if (((rows.constraint_event ?? []) as ConstraintEventRow[]).some(event => !ids.has(event.constraint_id))) {
+    throw new Error('备份里有找不到所属约束的记录。请换一份原始备份。');
   }
 }
 
@@ -190,6 +220,7 @@ export function parseSnapshot(text: string): Snapshot {
     }
     validateLedgerRows(name, rows);
   }
+  validateConstraintLinks(s.rows);
   if (!knownStores().some(name => Object.hasOwn(s.rows!, name))) throw new Error('备份中没有可恢复的数据表。');
   const counts = Object.fromEntries(knownStores().map(name => [name, (s.rows![name] ?? []).length]));
   const exported_at = typeof s.exported_at === 'string' && Number.isFinite(Date.parse(s.exported_at)) ? s.exported_at : '';
@@ -207,12 +238,15 @@ export async function restoreSnapshot(s: Snapshot, localKey?: string, retainCurr
     }
   }
   for (const name of names) validateLedgerRows(name, s.rows[name] ?? []);
+  validateConstraintLinks(s.rows);
   const wanted = Object.keys(s.rows).filter(k => (names as string[]).includes(k)) as StoreName[];
   const skipped = Object.keys(s.rows).filter(k => !(names as string[]).includes(k));
   const stores: Record<string, number> = {};
   let total = 0;
   await transact(names, 'readwrite', async (tx) => {
-    const previous = retainCurrent ? await snapshotIn(tx) : null;
+    const previous = retainCurrent ? snapshotJson(await snapshotIn(tx)) : null;
+    // 写入前按实际恢复路径校验，避免留下无法读取的恢复点。
+    if (previous) parseSnapshot(previous);
     for (const n of names) { tx.objectStore(n).clear().catch(() => {}); stores[n] = 0; }
     for (const n of wanted) {
       const store = tx.objectStore(n);
@@ -225,7 +259,7 @@ export async function restoreSnapshot(s: Snapshot, localKey?: string, retainCurr
     }
     await restoreShiftLinks(tx);
     if (localKey) await tx.objectStore('setting').put({ key: 'llm_key', value: localKey });
-    if (previous) await tx.objectStore('setting').put({ key: RECOVERY_KEY, value: snapshotJson(previous) });
+    if (previous) await tx.objectStore('setting').put({ key: RECOVERY_KEY, value: previous });
   });
   return { total, stores, skipped };
 }
@@ -269,6 +303,7 @@ export async function buildFeedIcs(days = 30, now = new Date()): Promise<string>
     if (!s.start_time || !s.end_time) continue;                        // 只钉钟点的没区间，导出去会变成全天事件，不如不导
     if (s.date < from || s.date > to) continue;
     const task = s.task_id ? byId.get(s.task_id) : null;
+    if (task?.deadline_completed_on && s.date >= (task.deadline_completed_ledger ?? task.deadline_completed_on)) continue;
     events.push({
       uid: 'daydiff-p-' + s.id, title: '[计划] ' + (task?.title ?? '没绑事务的时段'),
       date: parseHM(s.start_time) < cut * 60 ? addDays(s.date, 1) : s.date,
@@ -278,20 +313,6 @@ export async function buildFeedIcs(days = 30, now = new Date()): Promise<string>
     });
   }
   return buildIcs(events, { name: 'DayDiff ' + from.slice(5) + '–' + to.slice(5), now });
-}
-
-export function saveAsFile(filename: string, mime: string, text: string): void {
-  if (isNative()) {
-    // WebView 里 <a download> 点了没反应，改走应用目录 + 系统分享面板
-    void nativeSave(filename, text, 'utf8').catch(e => window.alert('导出没成功：' + String(e instanceof Error ? e.message : e)));
-    return;
-  }
-  const url = URL.createObjectURL(new Blob([text], { type: mime }));
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  a.click();
-  URL.revokeObjectURL(url);
 }
 
 export function backupFilename(dateKey: string): string {

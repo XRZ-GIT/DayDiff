@@ -13,6 +13,22 @@ export function PriorityMark({ priority }: { priority?: PlanPriority }) {
     ? <span className="chip chip-sm priority-mark" data-priority={priority}>{LABELS[priority]}</span> : null;
 }
 
+// 排序会立即移走已完成的行，仅保留一个不可交互的标记作为消散动画。
+export function fadeMissMark(button: HTMLElement) {
+  const mark = button.closest('li')?.querySelector<HTMLElement>('.repeat-miss');
+  if (!mark || !window.matchMedia || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  const rect = mark.getBoundingClientRect();
+  if (!rect.width || rect.bottom < 0 || rect.top > window.innerHeight) return;
+  const copy = mark.cloneNode(true) as HTMLElement;
+  copy.setAttribute('aria-hidden', 'true');
+  copy.classList.remove('repeat-miss');
+  copy.classList.add('miss-fade');
+  copy.style.left = rect.left + 'px';
+  copy.style.top = rect.top + 'px';
+  document.body.append(copy);
+  window.setTimeout(() => copy.remove(), 480);
+}
+
 export function MissMark({ count = 0 }: { count?: number }) {
   return count >= 2 ? <span className="chip chip-sm repeat-miss">已 {count} 次没做</span> : null;
 }

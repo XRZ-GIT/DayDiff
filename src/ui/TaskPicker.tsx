@@ -11,7 +11,7 @@ import { all, get, put } from '../db/db';
 import type { NewTask } from '../db/task';
 import { MODEL_CATEGORIES, suggestTaskCategory, type ModelCategory } from '../db/llm';
 import { todayLedger } from '../db/day';
-import { dayWord, formatDuration, isValidDate, toHM } from '../core/date';
+import { nowMinutes, dayWord, formatDuration, isValidDate, toHM } from '../core/date';
 import { parseLines, planTarget, type PlanTarget } from '../core/quicklog';
 import { titleSimilar } from '../core/normalize';
 import { placeInWindow, type AxisGap } from '../core/axis';
@@ -36,8 +36,10 @@ export interface TaskPickerProps {
   open: boolean;
   date: string;
   calendarDate: string;
+  cutHour: number;
   canPlan: boolean;
   startWithDeadline?: boolean;
+  advanced?: import('./entry').AdvancedEntry;
   draftTitle?: string;
   draftMinutes?: number;
   /** 本页这天的空隙：只有把落点算出来，「读成」那行才敢写几点，而不是只复述用户说过的词 */
@@ -49,7 +51,7 @@ export interface TaskPickerProps {
   onBatch?: (lines: string[], priority: PlanPriority) => Promise<{ added: number; rejected: string[] }>;
 }
 
-export function TaskPicker({ open, date, calendarDate, canPlan, startWithDeadline, gaps, onClose, onPick, onDeadline, onBatch, draftTitle, draftMinutes }: TaskPickerProps) {
+export function TaskPicker({ open, date, calendarDate, cutHour, canPlan, startWithDeadline, gaps, onClose, onPick, onDeadline, onBatch, advanced, draftTitle, draftMinutes }: TaskPickerProps) {
   const [text, setText] = useState('');
   const [priority, setPriority] = useState<PlanPriority>('normal');
   const [estimate, setEstimate] = useState('');
@@ -68,14 +70,18 @@ export function TaskPicker({ open, date, calendarDate, canPlan, startWithDeadlin
       setText(''); setEstimate(''); setDoneBulk(0); setCategory(null); setPriority('normal');
       setMode(null); setDueInput(null);
     }
+    else if (advanced) { setText(advanced.text); setPriority(advanced.priority ?? 'normal'); }
     else if (draftTitle) { setText(draftTitle); setEstimate(draftMinutes ? String(draftMinutes) : ''); }
-  }, [open, draftTitle, draftMinutes]);
+  }, [open, advanced, draftTitle, draftMinutes]);
 
   const minutes = Number(estimate);
   const validEstimate = !estimate || Number.isInteger(minutes) && minutes > 0 && minutes <= 1440;
-  const parsed = useMemo(() => draftTitle && text.trim()
+  const parsed = useMemo(() => advanced && text === advanced.text ? advanced.target
+    : draftTitle && text.trim()
     ? { title: text.trim(), date, start_time: null, end_time: null, minutes: validEstimate && minutes ? minutes : null, due_hint: null, due_date: null, deadline_only: false }
-    : planTarget(text, date, calendarDate), [date, calendarDate, draftTitle, minutes, text, validEstimate]);
+    : planTarget(text, date, calendarDate, cutHour, nowMinutes(new Date()))
+      ?? (advanced && text.trim() ? { ...advanced.target, title: text.trim() } : null),
+    [date, calendarDate, cutHour, advanced, draftTitle, minutes, text, validEstimate]);
   const deadlineMode = !canPlan || (mode ? mode === 'deadline' : !!startWithDeadline || !!parsed?.deadline_only);
   const due = dueInput ?? parsed?.due_date ?? '';
   const canSave = deadlineMode ? isValidDate(due) : validEstimate;
@@ -108,7 +114,7 @@ export function TaskPicker({ open, date, calendarDate, canPlan, startWithDeadlin
 
   const unclear = useMemo(() => tasks.filter(t => t.state === 'vague' && !t.deadline_tracked)
     .sort((a, b) => a.created_at.localeCompare(b.created_at)).slice(0, 6), [tasks]);
-  const shelved = useMemo(() => tasks.filter(t => t.state === 'someday' || t.state === 'dropped').slice(0, 6), [tasks]);
+  const shelved = useMemo(() => tasks.filter(t => !t.hold && !t.deadline_completed_on && (t.state === 'someday' || t.state === 'dropped')).slice(0, 6), [tasks]);
   /** 打字之前也得能逛：这一层顶掉的正是原来那一页，只留「没说清」会让人以为自己的事丢了 */
   const mine = useMemo(() => tasks.filter(t => !t.deadline_completed_on && (t.state === 'ready' || t.state === 'doing' || t.deadline_tracked && t.state === 'vague'))
     .sort((a, b) => (a.due_date ?? '9999').localeCompare(b.due_date ?? '9999') || b.updated_at.localeCompare(a.updated_at))
@@ -134,7 +140,8 @@ export function TaskPicker({ open, date, calendarDate, canPlan, startWithDeadlin
   }
 
   function addNew() {
-    if (newName) void save({ title: newName, aspect: selectedCategory || undefined });
+    if (newName) void save(advanced?.taskId && text === advanced.text ? { id: advanced.taskId }
+      : { title: newName, aspect: selectedCategory || undefined });
   }
 
   const browsing = !text.trim();

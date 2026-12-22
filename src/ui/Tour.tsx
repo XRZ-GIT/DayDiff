@@ -31,7 +31,7 @@ export function Tour({ view, onPlan, onQuick, onSettle, onDismiss, canReview }: 
   const next = !planned
     ? { hint: '写下一件今天想做的事，有时间也可以一起写。', label: '排一件事', run: onPlan }
     : !hasActual
-      ? { hint: '事情做完以后，可以点「做了」，也可以补记花了多久。', label: '记一笔', run: onQuick }
+      ? { hint: '做完后点「标记完成」，也可以补记实际用时。', label: '记一笔', run: onQuick }
       : canReview ? { hint: '一天结束时，核对计划和实际，再结账。', label: '去结账', run: onSettle }
         : { hint: '晚上 6 点后可核对今天的计划和实录。', label: '记一笔', run: onQuick };
 

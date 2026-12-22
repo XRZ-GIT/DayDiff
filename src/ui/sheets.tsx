@@ -1,3 +1,4 @@
+import { confirmConflict } from '../ui/decision';
 /**
  * 今日页的三个弹层（design §5）：补记、块动作、往空隙里塞一件事。
  * 一律走 Sheet 的单层锁，所以列表选择写成内联行——嵌套弹层会被锁吞掉，
@@ -7,22 +8,25 @@ import { useEffect, useState } from 'react';
 import { Play, Trash2 } from 'lucide-react';
 import type { DayBlock } from '../db/day';
 import {
-  cancelInstance, cancelTimer, commitQuickLog, deleteLog, demoteSlot, dropTask, editLog, exactPlannedTask, fillGap, plannedTaskChoices,
-  promoteSlot, purgeSlot, quickDraft, quickLogTiming, shiftSlotToDate, startTimer, stepSlot, todayLedger,
+  dayView, cancelInstance, cancelTimer, commitQuickLog, deleteLog, demoteSlot, dropTask, editLog, exactPlannedTask, plannedTaskChoices,
+  promoteSlot, purgeSlot, quickDraft, quickLogTiming, startTimer, stepSlot, todayLedger,
   type QuickDraft,
 } from '../db/day';
+import { scheduleConflict } from '../db/timeline';
+import { stepRange } from '../core/timeline';
 import { moveInstance } from '../db/routine';
-import { createTask } from '../db/task';
+import { FinishGoal } from './DeadlineTasks';
+import { fromBlock, type Entry } from './entry';
 import { descOfItem, DescEdit, editDesc, rule } from './JudgeCard';
-import { all, del } from '../db/db';
-import type { TaskRow } from '../types';
 import { addDays, dayWord, formatDuration, parseHM, toHM } from '../core/date';
 import { isPlanDone } from '../core/plan';
-import { bucketLabel } from './TimeAxis';
+import { bucketClass, planStatusLabel, StateMark } from './TimeAxis';
+import { lastProgress } from '../core/management';
+import { shiftPlan } from './actions';
 import { Sheet } from './sheet';
 import { toast, undoable } from './toast';
 import { runAction, useLive } from './live';
-import { EmptyState } from './bits';
+
 import { MODEL_TASK_LIMIT, suggestTaskLink } from '../db/llm';
 import { useModelAvailable, useModelSuggestion } from './modelSuggestion';
 import { EditMustReminder, EditPlanPriority } from './PlanPriority';
@@ -33,6 +37,8 @@ const spanMin = (start: number | null, end: number | null): number | null =>
 /* ───────────────────────── 补记 ───────────────────────── */
 
 export interface QuickSheetProps {
+  initialText?: string;
+  initialMinutes?: number | null;
   open: boolean;
   date: string;
   onClose: () => void;
@@ -40,7 +46,7 @@ export interface QuickSheetProps {
   preset?: { start: number; end: number } | null;
 }
 
-export function QuickSheet({ open, date, onClose, preset }: QuickSheetProps) {
+export function QuickSheet({ open, date, onClose, preset, initialText, initialMinutes }: QuickSheetProps) {
   const [text, setText] = useState('');
   const [preview, setPreview] = useState<{ text: string; date: string; draft: QuickDraft | null } | null>(null);
   const [manual, setManual] = useState(false);
@@ -52,8 +58,9 @@ export function QuickSheet({ open, date, onClose, preset }: QuickSheetProps) {
 
   useEffect(() => {
     if (!open) { setText(''); setPreview(null); setManual(false); setFrom(''); setTo(''); setLink(null); return; }
+    if (initialText) setText(initialText);
     if (preset) { setFrom(toHM(preset.start)); setTo(toHM(preset.end)); setManual(true); }
-  }, [open, preset?.start, preset?.end]);
+  }, [open, preset?.start, preset?.end, initialText]);
 
   useEffect(() => {
     if (!open || !text.trim()) return;
@@ -72,7 +79,7 @@ export function QuickSheet({ open, date, onClose, preset }: QuickSheetProps) {
   const start = !useManual && p ? p.start_min : (from ? parseHM(from) : null);
   const end = !useManual && p ? p.end_min : (to ? parseHM(to) : null);
   const span = start === end ? null : spanMin(start, end);
-  const minutes = span ?? (useManual && (start != null || end != null) ? null : p?.minutes ?? null);
+  const minutes = span ?? (useManual && (start != null || end != null) ? null : p?.minutes ?? initialMinutes ?? null);
   const title = (p?.text || text).trim();
   const timing = draft ? quickLogTiming({ ...draft, date: draft.calendar_date ? draft.date : date }, start, end) : { date, future: false };
   const { date: logDate, future } = timing;
@@ -199,52 +206,104 @@ export function QuickSheet({ open, date, onClose, preset }: QuickSheetProps) {
 /* ───────────────────────── 块动作 ───────────────────────── */
 
 export interface BlockSheetProps {
+  onEntry: (entry: Entry) => void;
   open: boolean;
   block: DayBlock | null;
   date: string;
   cutHour: number;
   running: boolean;
+  activeId?: string;
   /** 这天结过账就不再给改描述的入口：结账的含义是这天的数定下来了 */
   settled?: boolean;
   onClose: () => void;
 }
 
 /** 计划/底图/实录三种块共用一层，动作按块的种类分组：用户不该先想「这是哪张表」 */
-export function BlockSheet({ open, block, date, cutHour, running, settled, onClose }: BlockSheetProps) {
+export function BlockSheet({ open, block, date, cutHour, running, activeId, settled, onClose, onEntry }: BlockSheetProps) {
   const [detail, setDetail] = useState(false);
+  const [saving, setSaving] = useState<'done' | 'shift' | null>(null);
   useEffect(() => { if (!open) setDetail(false); }, [open]);
   if (!block) return <Sheet open={false} title="" onClose={onClose}>{null}</Sheet>;
 
   const slotId = block.slot && !block.id.startsWith('base:') ? block.slot.id : null;
-  const start = block.start, end = block.end;
+  const start = block.start % 1440, end = start + (block.end - block.start);
   /** 未来日还没发生：计时和「记一笔已发生的」都不该出现，否则记出来的账对不上那天 */
   const ahead = date > todayLedger();
   const readonly = date < todayLedger();
-  const canChangePlan = !readonly && !settled;
+  const timing = !!slotId && activeId === slotId;
+  const canChangePlan = !readonly && !settled && !timing;
   const nextWord = dayWord(addDays(date, 1), todayLedger());
   const clock = { date, calendar_date: start < cutHour * 60 ? addDays(date, 1) : date, cut_hour: cutHour };
   const canRecordPlan = !ahead && !quickLogTiming(clock, start, end).future;
+  const bucket = block.item?.bucket;
+  const done = isPlanDone(bucket);
+
+  async function savePlan(action: 'done' | 'shift', save: () => Promise<boolean>) {
+    if (saving) return;
+    setSaving(action);
+    try { if (await save()) onClose(); }
+    finally { setSaving(null); }
+  }
+
+  async function step(delta: number) {
+    if (!block?.slot?.start_time || !slotId) return;
+    const range = stepRange(block.slot.start_time, block.slot.end_time, delta, cutHour);
+    if (!range) { toast('调整后会跨过账本日切时间，请改用调整时段'); return; }
+    const conflict = scheduleConflict(await dayView(date), range.start_time, range.end_time, slotId);
+    if (conflict && !await confirmConflict(conflict)) return;
+    await act(() => stepSlot(slotId, delta), delta > 0 ? '往后挪了 15 分钟' : '往前挪了 15 分钟');
+  }
 
   async function act(fn: () => Promise<(() => Promise<void>) | null>, label: string) {
-    const revert = await runAction(fn);
-    if (!revert) { toast('这一步在今天的时间窗里放不下'); return; }
-    await undoable(label, revert);
-    onClose();
+    try {
+      const revert = await runAction(fn);
+      if (!revert) { toast('这一步在今天的时间窗里放不下'); return; }
+      await undoable(label, revert);
+      onClose();
+    } catch { toast('计划已有变化，请重新打开后再试'); }
   }
 
   return (
-    <Sheet open={open} title={block.title} hint={hintOf(block)} onClose={onClose}>
-      {!ahead && block.kind === 'plan' && block.item && (
-        <div className="row wrap gap8">
-          <span className="meta">{bucketLabel(block.item.bucket)}</span>
-          {!isPlanDone(block.item.bucket) && <button className="btn btn--sm btn--quiet" type="button" onClick={async () => {
-            if (!block.item) return;
-            await rule(block.item, date, 'done');
-            onClose();
-          }}>做了</button>}
+    <Sheet open={open} title={block.title} hint={hintOf(block)} onClose={onClose} actionFeedback dismissible={!saving}>
+      {block.task && <div className="row wrap">
+        <span className="meta task-title grow">{lastProgress(block.task)}</span>
+        <a className="btn btn--sm" href={'#/tasks?id='+encodeURIComponent(block.task.id)+'&progress=1&d='+date}>进展与详情</a>
+      </div>}
+      {timing && <p className="meta">正在计时，请先停止或取消计时再调整排期。</p>}
+      {!timing && !settled && !ahead && block.kind === 'plan' && block.item && (
+        <div className="row wrap gap8" aria-busy={saving === 'done'}>
+          <span className={'chip ' + (done ? 'plan-status--done' : bucketClass(bucket))}>
+            <StateMark bucket={done ? 'done' : bucket} />{planStatusLabel(bucket)}
+          </span>
+          {!done && <button className="btn btn--sm btn--quiet" type="button" disabled={!!saving}
+            onClick={() => void savePlan('done', () => rule(block.item!, date, 'done'))}>
+            {saving === 'done' ? '保存中…' : block.task?.deadline_tracked ? '完成本次' : '仅标记完成'}
+          </button>}
+          {!readonly && block.task?.deadline_tracked && !block.task.deadline_completed_on &&
+            <FinishGoal task={block.task} book={date} disabled={!!saving || timing} onFinished={onClose} />}
         </div>
       )}
 
+      <div className="row wrap gap8">
+        <span className="meta num">{block.start_time}–{block.end_time}</span>
+        {canChangePlan && block.kind === 'plan' && block.slot && !block.slot.routine_id && block.slot.source !== 'calendar' &&
+          !done && !timing && <button className="btn btn--sm" onClick={() => onEntry(fromBlock(block, 'plan'))}>调整时段</button>}
+        {block.log && !settled && <button className="btn btn--sm" onClick={() => onEntry(fromBlock(block, 'log'))}>修改实录时间</button>}
+        {!timing && block.kind === 'plan' && !ahead && <button className="btn btn--sm" onClick={() => onEntry(fromBlock(block, 'log'))}>补记实际时间</button>}
+        {!timing && block.kind === 'plan' && canRecordPlan && !block.item?.log_ids.length && !block.logs?.length &&
+          <button className="btn btn--sm btn--primary" disabled={!!saving}
+            onClick={async () => {
+              if (saving) return;
+              setSaving('done');
+              try {
+                const result = await commitQuickLog({ date, text: block.title, start_min: start % 1440, end_min: end % 1440,
+                  minutes: end - start, task_id: block.task_id ?? null, routine_id: block.slot?.routine_id });
+                await undoable('已按计划记入实际用时 · ' + formatDuration(end - start), result.revert);
+                onClose();
+              } catch { toast('保存失败，请重试'); }
+              finally { setSaving(null); }
+            }}>按计划时间记一笔</button>}
+      </div>
       {!settled && (block.item || block.log || slotId) && (
         <div className="group">
           <p className="meta group__title">这条写的是</p>
@@ -263,8 +322,8 @@ export function BlockSheet({ open, block, date, cutHour, running, settled, onClo
           <div className="row wrap gap8">
             {[-30, -15, 15, 30].map(d => (
               <button key={d} className="btn btn--sm" disabled={block.log!.start_time == null} onClick={() => act(async () => {
-                const s = block.start;
-                const e = Math.max(s + 5, block.end + d);
+                const s = start;
+                const e = Math.max(s + 5, end + d);
                 if (quickLogTiming(clock, s, e).future) { toast('这段时间还没结束'); return null; }
                 return editLog(block.log!.id, { start_time: toHM(s), end_time: toHM(e) });
               }, (d > 0 ? '加长 ' : '缩短 ') + Math.abs(d) + ' 分钟')}>{d > 0 ? '+' : ''}{d} 分钟</button>
@@ -295,32 +354,18 @@ export function BlockSheet({ open, block, date, cutHour, running, settled, onClo
                 <Play size={14} /> 计时
               </button>
             )}
-            {canRecordPlan && block.start_time != null && block.end_time != null && (
-              <button className="btn btn--sm" onClick={async () => {
-                const r = await runAction(() => commitQuickLog({
-                  date, text: block.title, start_min: start, end_min: end,
-                  minutes: spanMin(start, end) ?? block.slot!.minutes ?? 0, task_id: block.slot!.task_id,
-                }));
-                await undoable('已按这段时间记了一笔（计划那格没改）', r.revert);
-                onClose();
-              }}>就按这段记一笔</button>
-            )}
             {canChangePlan && <button className="btn btn--sm btn--quiet" onClick={() => setDetail(v => !v)}>{detail ? '收起' : '更多动作'}</button>}
           </div>
           {detail && canChangePlan && (
             <div className="row wrap gap8">
               {[-15, 15].map(d => (
-                <button key={d} className="btn btn--sm" onClick={() => act(() => stepSlot(slotId, d), d > 0 ? '往后挪了 15 分钟' : '往前挪了 15 分钟')}>
+                <button key={d} className="btn btn--sm" onClick={() => void step(d)}>
                   {d > 0 ? '后移 15 分' : '前移 15 分'}
                 </button>
               ))}
-              <button className="btn btn--sm" onClick={async () => {
-                const r = await runAction(() => shiftSlotToDate(slotId, addDays(date, 1)));
-                if (r) {
-                  await undoable('已顺延到' + nextWord, r.revert);
-                  onClose();
-                } else toast('这条排期无法顺延，请查看目标日的计划。');
-              }}>顺延到{nextWord}</button>
+              <button className="btn btn--sm" type="button" disabled={!!saving}
+                onClick={() => void savePlan('shift', () => shiftPlan(slotId, addDays(date, 1), block.title))}>
+                {saving === 'shift' ? '顺延中…' : '顺延到' + nextWord}</button>
               {block.slot!.planned_mode === 'timed' ? (
                 <button className="btn btn--sm" onClick={() => act(() => demoteSlot(slotId), '已改成不定时，还在今天')}>改成不定时</button>
               ) : (
@@ -383,105 +428,4 @@ function hintOf(b: DayBlock): string {
   if (b.id.startsWith('base:')) return '来自你在「日常」添加的固定日程。';
   if (b.slot?.planned_mode === 'list') return '没定时间的东西没有时段，只有今天做不做。';
   return '计划不等于已做。';
-}
-
-/* ───────────────────────── 空隙填充 ───────────────────────── */
-
-export interface GapSheetProps {
-  open: boolean;
-  date: string;
-  gap: { start: number; end: number } | null;
-  onClose: () => void;
-}
-
-/** 点空隙之后只有两条路：挑一件已有的事，或者当场说一件新的（design §2 三条录入路径之外不加班）。
- * 两条都不设门槛、都不问时长——这一层与「排一件事」用的是同一句话口径（用户 11-24）。 */
-export function GapSheet({ open, date, gap, onClose }: GapSheetProps) {
-  const [tab, setTab] = useState<'pick' | 'new'>('pick');
-  const [q, setQ] = useState('');
-  const { data: tasks } = useLive<TaskRow[]>(() => all('task'), [open], []);
-
-  useEffect(() => {
-    if (!open) setQ('');
-  }, [open]);
-
-  // Radix 关掉这层时还会再渲染一次，那一刻 `gap` 已经是 null：整棵树会因为
-  // `Cannot read properties of null (reading 'start')` 白屏（11-24 浏览器实测：
-  // 在「说一件新的」里打完字点关闭）。与 BlockSheet 同一处理——关掉就渲染空层，
-  // 下面的读数因此不必再逐处判空。
-  if (!gap) return <Sheet open={false} title="" onClose={onClose}>{null}</Sheet>;
-  const gapWin = gap;
-  const gapMin = spanMin(gapWin.start, gapWin.end)!;
-
-  const pickable = tasks
-    .filter(t => t.state === 'ready' || t.state === 'doing')
-    .sort((a, b) => b.concreteness - a.concreteness)
-    .slice(0, 8);
-
-  const placed = (mins: number | null): string =>
-    mins ? toHM(gapWin.start) + '–' + toHM(gapWin.start + mins) : toHM(gapWin.start) + ' 起，没定多久';
-
-  async function pick(t: TaskRow) {
-    const r = await runAction(() => fillGap(date, gapWin.start, t.id, t.estimate_min));
-    if (!r) { toast('这件事没找着了，回今天再试'); return; }
-    await undoable('已排进 ' + placed(t.estimate_min), r.revert);
-    onClose();
-  }
-
-  async function createAndPick() {
-    if (!q.trim()) return;
-    const created = await runAction(() => createTask({ title: q.trim(), origin: 'manual' }));
-    // 点空隙只回答「从几点起」，不回答「这件事多久」：时长留到散场记实际那笔（用户 11-24）
-    const r = await runAction(() => fillGap(date, gapWin.start, created.row.id, created.row.estimate_min));
-    if (!r) { toast('这一格没排上，回今天再试'); return; }
-    await undoable('已新建并排进 ' + placed(created.row.estimate_min), async () => {
-      await r.revert();
-      await del('task', created.row.id);
-    });
-    onClose();
-  }
-
-  return (
-    <Sheet
-      open={open}
-      title={toHM(gapWin.start) + '–' + toHM(gapWin.end) + ' 空着'}
-      hint={gapMin >= 15 ? '钉在 ' + toHM(gapWin.start) + ' 起，做完了再记实际花了多久。' : '空隙不到一刻钟，硬塞进去也做不完。'}
-      onClose={onClose}
-      footer={
-        <div className="row gap8">
-          <button className={'segbtn' + (tab === 'pick' ? ' segbtn--on' : '')} onClick={() => setTab('pick')}>选已有的</button>
-          <button className={'segbtn' + (tab === 'new' ? ' segbtn--on' : '')} onClick={() => setTab('new')}>说一件新的</button>
-        </div>
-      }
-    >
-      {tab === 'pick' ? (
-        pickable.length ? (
-          <ul className="list">
-            {pickable.map(t => (
-              <li key={t.id}>
-                <button className="pickrow" onClick={() => pick(t)} disabled={!gap}>
-                  <span className="pickrow__title">{t.title}</span>
-                  {t.estimate_min != null && <span className="meta num">{formatDuration(t.estimate_min)}</span>}
-                </button>
-              </li>
-            ))}
-          </ul>
-        ) : (
-          <EmptyState title="手头还没有事" hint="切到「说一件新的」写一句就排进来，已有的事在「排一件事」里点一下也排得进。" />
-        )
-      ) : (
-        <>
-          <label className="field">
-            <span className="field__label">这件事是什么</span>
-            <input className="input" autoFocus value={q} placeholder="动词开头，如 复习概率论" onChange={e => setQ(e.target.value)}
-              onKeyDown={e => { if (e.key === 'Enter') createAndPick(); }} />
-          </label>
-          <p className="meta">这段空着 {formatDuration(gapMin)}；先钉在 {toHM(gapWin.start)}，多久留到做完了记。</p>
-          <button className="btn btn--primary" disabled={!q.trim() || !gap} onClick={() => void createAndPick()}>
-            就排进 {toHM(gapWin.start)}
-          </button>
-        </>
-      )}
-    </Sheet>
-  );
 }

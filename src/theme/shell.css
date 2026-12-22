@@ -1,16 +1,25 @@
 /* 应用外壳：顶部细条 + 主区 + 底部导航（§7 移动优先，§2 点击预算要求一级页永远一跳可达） */
 
-.shell { display: flex; flex-direction: column; min-height: 100%; }
+.shell { display: flex; flex-direction: column; min-height: 100%; max-inline-size: 860px; margin-inline: auto; background: var(--bg); }
+@media (min-width: 861px) {
+  body { background: radial-gradient(ellipse at 50% 10%, var(--stage-glow), transparent 68%) fixed, var(--stage); }
+  .shell { border-inline: 1px solid var(--border); }
+}
 .topbar {
   position: sticky; top: 0; z-index: 5;
   display: flex; align-items: center; gap: var(--sp-2);
-  padding: max(var(--sp-2), env(safe-area-inset-top)) var(--pad-page) var(--sp-2);
+  padding: max(var(--sp-1), env(safe-area-inset-top)) var(--pad-page) var(--sp-1);
   background: var(--bg);
 }
-.topbar__brand { font-family: var(--f-display); font-weight: 750; font-size: var(--fs-card); }
-.topbar__date { font-family: var(--f-num); font-size: var(--fs-compact); color: var(--ink-2); white-space: nowrap; }
-.topbar__action > svg { box-sizing: content-box; padding: var(--sp-2); border: 1px solid var(--border); border-radius: 50%; background: var(--surface); }
-.main { flex: 1 1 auto; padding: var(--sp-3) var(--pad-page) calc(var(--nav-height) + var(--sp-4) + env(safe-area-inset-bottom)); max-width: 860px; width: 100%; margin: 0 auto; }
+.topbar__home { display: inline-flex; align-items: center; gap: var(--sp-2); min-block-size: var(--tap); color: var(--ink-1); border-radius: var(--r-phone); }
+.topbar__mark { display: grid; place-items: center; inline-size: var(--sp-8); block-size: var(--sp-8); border-radius: var(--r-block); background: var(--brand); color: var(--on-brand); }
+.topbar__text { display: grid; line-height: 1.23; }
+.topbar__brand { font-weight: 700; font-size: var(--fs-body); }
+.topbar__date { font-size: var(--fs-compact); color: var(--ink-2); white-space: nowrap; }
+.topbar__action { border-radius: var(--r-phone); }
+.topbar__action:hover, .topbar__home:hover { background: var(--accent-soft); }
+.main { flex: 1 1 auto; padding: var(--sp-3) var(--pad-page) calc(var(--nav-height) + var(--sp-4) + env(safe-area-inset-bottom)); width: 100%; }
+.main:focus { outline: none; }
 :where(button, a, summary, [tabindex]) { scroll-margin-block: calc(var(--tap) + var(--sp-4)) calc(var(--nav-height) + var(--dock-height)); }
 .main--wide { max-width: 1120px; }
 
@@ -18,7 +27,11 @@
   position: fixed; inset-inline: 0; bottom: 0; z-index: 6;
   display: grid; grid-auto-flow: column; grid-auto-columns: 1fr;
   border-top: 1px solid var(--border);
-  background: var(--surface);
+  max-inline-size: 860px;
+  margin-inline: auto;
+  background: color-mix(in srgb, var(--surface) 94%, transparent);
+  backdrop-filter: blur(var(--sp-3));
+  padding-inline: var(--sp-3);
   padding-bottom: env(safe-area-inset-bottom);
 }
 .tabbar a {
@@ -26,7 +39,7 @@
   min-height: calc(var(--nav-height) - 1px); padding: var(--sp-1) 0;
   font-size: var(--fs-compact); color: var(--ink-2); text-decoration: none;
 }
-.tabbar__icon { display: grid; place-items: center; width: 52px; height: var(--sp-6); border-radius: var(--r-chip); }
+.tabbar__icon { display: grid; place-items: center; width: calc(var(--tap) - var(--sp-1)); height: calc(var(--sp-6) + var(--sp-1)); border-radius: var(--r-chip); }
 .tabbar a[aria-current='page'] { color: var(--accent); font-weight: 700; }
 .tabbar a[aria-current='page'] .tabbar__icon { background: var(--accent-soft); }
 .tabbar a:focus-visible { outline-offset: -2px; }

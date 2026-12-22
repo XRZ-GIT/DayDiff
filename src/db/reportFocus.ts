@@ -1,3 +1,4 @@
+import { returnState } from './returnState';
 import { addDays, diffDays, isValidDate, PLAN_AHEAD_DAYS } from '../core/date';
 import { normalize } from '../core/normalize';
 import type { Bucket, PlanSlotRow, TaskRow } from '../types';
@@ -159,8 +160,8 @@ export function smartReportInput(goals: readonly ReportGoal[], risks: readonly R
 
 export async function loadReportFocus(start: string, end: string, book: string, rows: readonly ActivityRow[]) {
   const horizon = addDays(book, 1);
-  const [slots, tasks, rulings] = await Promise.all([
-    byIndex('plan_slot', 'by_date', IDBKeyRange.upperBound(addDays(book, PLAN_AHEAD_DAYS))), all('task'), all('outcome'),
+  const [slots, tasks, rulings, recovery] = await Promise.all([
+    byIndex('plan_slot', 'by_date', IDBKeyRange.upperBound(addDays(book, PLAN_AHEAD_DAYS))), all('task'), all('outcome'), returnState(),
   ]);
   const taskMap = new Map(tasks.map(task => [task.id, task]));
   const plans = new Map<string, PlanSlotRow>(slots.map(slot => [slot.id, slot]));
@@ -200,10 +201,11 @@ export async function loadReportFocus(start: string, end: string, book: string, 
   const risks: ReportRisk[] = [];
   for (const [id, slotsForTask] of family) {
     const task = taskMap.get(id);
-    if (task?.deadline_completed_on || task && ['done', 'dropped', 'someday'].includes(task.state)) continue;
+    if (task?.hold || task?.deadline_completed_on || task && ['done', 'dropped', 'someday'].includes(task.state)) continue;
     const ordered = [...slotsForTask].sort((a, b) => b.date.localeCompare(a.date) || b.updated_at.localeCompare(a.updated_at));
     const bucketOf = (slot: PlanSlotRow): Bucket => explicit.get(slot.id) ?? snapshots.get(slot.id)?.bucket ?? 'unknown';
-    const pending = ordered.filter(slot => !slot.shifted_to_date && !forwarded.has(slot.id) && bucketOf(slot) !== 'shifted' && !terminal(bucketOf(slot)));
+    const pending = ordered.filter(slot => slot.date > (task?.recovered_through ?? '') &&
+      (task?.deadline_tracked || slot.date > (recovery?.through ?? '')) && !slot.shifted_to_date && !forwarded.has(slot.id) && bucketOf(slot) !== 'shifted' && !terminal(bucketOf(slot)));
     const dueOf = (slot: PlanSlotRow) => task?.due_date && isValidDate(task.due_date) ? task.due_date : slot.date;
     const urgentSlot = pending.filter(slot => slot.priority === 'must' && dueOf(slot) <= horizon)
       .sort((a, b) => dueOf(a).localeCompare(dueOf(b)) || a.date.localeCompare(b.date) ||

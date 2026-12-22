@@ -1,0 +1,39 @@
+.manager { display: flex; flex-direction: column; gap: var(--sp-3); overflow-wrap: anywhere; }
+.manager .row > * { min-width: 0; }
+.manager .row > .btn, .manager svg { flex-shrink: 0; }
+.manager input.input, .manager textarea, .manager select { max-width: 100%; min-width: 0; width: 100%; }
+.manager .row input.input { flex: 1; width: 0; }
+.manager .row input[type=date] { flex: 1 1 9.5rem; min-width: 9.5rem; }
+.manager .manager-schedule { display: grid; grid-template-columns: minmax(0,1fr) auto; }
+.manager .manager-schedule input[type=date] { width: 100%; min-width: 0; font-size: var(--fs-meta); }
+.manager .manager-schedule .btn { padding-inline: var(--sp-2); }
+@media (max-width: 21rem) {
+  .manager .manager-schedule { grid-template-columns: minmax(0,1fr); }
+}
+.manager-schedule .resume { grid-column: 1/-1; justify-self: start; }
+.manager label.row { flex-wrap: wrap; }
+.manager .manager-list a { gap: var(--sp-3); }
+.manager summary { min-height: var(--tap); align-content: center; }
+.manager details.card { padding-block: var(--sp-1); }
+.manager details.card[open] { padding-bottom: var(--pad-card); }
+.manager summary::marker { color: var(--accent); }
+.manager .manager-actions { display: grid; grid-template-columns: repeat(auto-fit,minmax(6rem,1fr)); gap: var(--sp-2); }
+.manager .manager-create summary { list-style: none; }
+.manager-search { padding-inline: var(--sp-3); color: var(--ink-2); }
+.manager-search input { border: none; background: transparent; min-height: var(--tap); flex: 1; color: var(--ink-1); }
+.manager-hint { background: var(--plan-soft); color: var(--accent); padding: var(--sp-3); border-radius: var(--r-card); text-align: left; }
+.manager-tabs { display: flex; gap: var(--sp-2); overflow: auto; padding-block: var(--sp-1); }
+.manager-tabs > * { flex-shrink: 0; }
+.manager .chip[aria-pressed="true"] { background: var(--accent); color: var(--on-accent); }
+.manager-list { padding-inline: var(--pad-card); }
+.manager-list a, .manager-line { padding-block: var(--sp-3); color: var(--ink-1); }
+.manager-list p { margin-top: var(--sp-1); }
+.manager-list a + a, .manager-line + .manager-line { border-top: thin solid var(--hairline); }
+.manager-list svg { color: var(--ink-2); }
+.manager [data-risk="true"] { color: var(--warn-ink); }
+.manager summary { cursor: pointer; font-weight: 600; }
+.manager details[open] > summary { margin-bottom: var(--sp-3); }
+.manager-create { color: var(--accent); text-align: end; }
+.manager-create[open] { width: 65%; }
+.manager-notes { white-space: pre-wrap; }
+.manager progress { width: 100%; accent-color: var(--accent); }

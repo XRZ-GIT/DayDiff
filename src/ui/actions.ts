@@ -4,9 +4,9 @@
  */
 import { useCallback } from 'react';
 import type { ActionRunner } from './ReminderCenter';
-import { addDays } from '../core/date';
+import { addDays, dayWord } from '../core/date';
 import { median } from '../core/normalize';
-import { dropTask, editSlot, shiftSlotToDate, startTimer } from '../db/day';
+import { dropTask, editSlot, shiftSlotToDate, startTimer, todayLedger } from '../db/day';
 import { splitTask, type SplitResult } from '../db/task';
 import { all, get, put } from '../db/db';
 import { invalidate, runAction } from './live';
@@ -15,6 +15,24 @@ import { reviewActionLink } from './route';
 import type { TaskRow } from '../types';
 
 export const goHash = (hash: string) => { window.location.hash = hash; };
+
+export async function shiftPlan(slotId: string, date: string, title?: string): Promise<boolean> {
+  try {
+    const result = await runAction(() => shiftSlotToDate(slotId, date));
+    if (!result) {
+      toast('顺延未保存，请核对目标日是否已排过或已结账');
+      return false;
+    }
+    const destination = dayWord(date, todayLedger());
+    const shortDate = date.slice(5).replace('-', '/');
+    const label = destination.endsWith(shortDate) ? destination : destination + '（' + shortDate + '）';
+    await undoable('已顺延到' + label + (title ? ' · ' + title : ''), result.revert);
+    return true;
+  } catch {
+    toast('顺延保存失败，请再试一次');
+    return false;
+  }
+}
 
 export function showSplitResult(message: string, result: SplitResult): Promise<void> {
   return undoable(message, async () => {
@@ -89,8 +107,7 @@ export function useActions(date: string): ActionRunner {
       }
       case 'task.tomorrow': {
         if (slotId) {
-          const r = await runAction(() => shiftSlotToDate(slotId, addDays(date, 1)));
-          if (r) await undoable('已挪到明天的空隙', r.revert);
+          await shiftPlan(slotId, addDays(date, 1));
           return;
         }
         if (!taskId) { toast('要先选中一件事'); return; }
@@ -109,7 +126,7 @@ export function useActions(date: string): ActionRunner {
       }
       case 'estimate.calib': {
         if (!slotId) { toast('要选中时间轴上的一格'); return; }
-        await calibSlot(slotId);
+        await calibSlot(slotId).catch(() => toast('请先停止计时，或检查这条计划是否仍可修改'));
         return;
       }
       case 'timer.one': {

@@ -1,17 +1,19 @@
 // DayDiff service worker：本地优先产品的离线底线（design §7）
-// 不做构建期预缓存（Vite 产物是哈希名，硬编码清单必然过期），改运行期缓存：
-// 同站 GET → 先命中缓存，未命中走网络并回填；导航请求网络失败时回退到缓存的 index.html。
-const CACHE = 'daydiff-v3';
+// 首次成功安装时缓存各页脚本和样式，离线首次打开次级页面也可用。
+const CACHE = 'daydiff-v4';
 const SHELL = './';
+const ASSETS = [/* build-assets */];
 
 self.addEventListener('install', (e) => {
-  e.waitUntil(caches.open(CACHE).then((c) => c.add(SHELL)).then(() => self.skipWaiting()));
+  e.waitUntil(caches.open(CACHE).then(c => c.addAll([
+    new Request(SHELL, {cache:'no-cache'}), new Request('./kb.json', {cache:'no-cache'}), ...ASSETS,
+  ])).then(() => self.skipWaiting()));
 });
 
 self.addEventListener('activate', (e) => {
   e.waitUntil(
     caches.keys()
-      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k))))
+      .then((keys) => Promise.all(keys.filter((k) => k.startsWith('daydiff-v') && k !== CACHE).map((k) => caches.delete(k))))
       .then(() => self.clients.claim()),
   );
 });

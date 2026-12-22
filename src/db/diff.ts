@@ -17,11 +17,13 @@ import { needsPlanCheck, PLAN_CHECK_DEFERRED, settlementChecks } from '../core/p
 import {
   isBaselineLog, isBaselineSlot, logMinutes, reconcileDay, verifyAccounts, type AccountCheck, type DayMetrics, type ReconcileInput, type ReconcileResult,
 } from '../core/reconcile';
-import { all, byIndex, del, get, getDb, put, settingGet, slotUqKey, transact, type DayDiffDB, type RowOf, type StoreName } from './db';
+import { all, byIndex, del, get, getDb, put, settingGet, slotUqKey, transact, type DayDiffDB, type StoreName } from './db';
 import type { IDBPTransaction } from 'idb';
+import { returnState } from './returnState';
 import { removeResolvedRollovers, undoRollover, writeRollover } from './rollover';
 
 export interface ReconcileBundle {
+  archived?: boolean;
   date: string;
   slots: PlanSlotRow[];
   storedSlots: PlanSlotRow[];
@@ -36,6 +38,11 @@ export interface ReconcileBundle {
 
 /** 底图格按 design §3.1 现算，不落库；与种子里已写死的 routine 格按 (日期, 时段) 去重。 */
 export async function baselineSlotsFor(date: string): Promise<PlanSlotRow[]> {
+  return (await loadBaseline(date)).slots;
+}
+
+// 同一次读取供日常展开、归类和今日时间轴共用，不跨刷新缓存。
+async function loadBaseline(date: string) {
   const [routines, anchor, week, cut, report] = await Promise.all([
     all('routine'), settingGet('anchor_date'), settingGet('week_starts_on_monday'), settingGet('day_cut_hour'), get('diff_report', date),
   ]);
@@ -55,7 +62,7 @@ export async function baselineSlotsFor(date: string): Promise<PlanSlotRow[]> {
       minutes: instanceMinutes(inst), source: 'routine', confirmed: 1, created_at: '', updated_at: '',
     });
   }
-  return out;
+  return { slots: out, routines, report };
 }
 
 const isRoutineSlot = (s: PlanSlotRow) => s.source === 'routine';
@@ -100,28 +107,35 @@ export async function recentMissCounts(before: string): Promise<Map<string, numb
 }
 
 export async function loadDay(date: string): Promise<ReconcileBundle> {
+  return (await loadDayData(date)).bundle;
+}
+
+export async function loadDayData(date: string) {
   assertDate(date, 'date');
-  const [slots, logs, tasks, outcomes, live, routines] = await Promise.all([
-    byIndexDate('plan_slot', date), byIndexDate('log_entry', date), all('task'),
-    all('outcome'), baselineSlotsFor(date), all('routine'),
+  const [slots, logs, tasks, outcomes, baseline, recovery] = await Promise.all([
+    byIndex('plan_slot', 'by_date', date), byIndex('log_entry', 'by_date', date), all('task'),
+    all('outcome'), loadBaseline(date), returnState(),
   ]);
+  const { slots: live, routines, report } = baseline;
+  const past = recovery && date < recovery.book;
+  const archived = report?.confirmed_at ? !!report.archived_review : !!past && date <= recovery.through;
+  // 无实际活动时不追生成整天的日常。用户预先排好的独立计划仍可手动核对。
+  const skipIdle = !report?.confirmed_at && past && !logs.length &&
+    !outcomes.some(o => o.date === date && o.decided_by === 'user');
   const stored = new Set(slots.filter(isRoutineSlot).map(slotUqKey));
-  return {
+  const bundle: ReconcileBundle = {
     date,
     // 库里已有的 routine 格优先（带真 id），live 只补它缺的那些
-    slots: [...slots, ...live.filter(s => !stored.has(slotUqKey(s)))],
+    archived,
+    slots: skipIdle ? slots.filter(s => s.source !== 'routine') : [...slots, ...live.filter(s => !stored.has(slotUqKey(s)))],
     storedSlots: slots,
     logs,
     tasks,
     outcomes: outcomes.filter(o => o.date === date),
-    baselineSlots: live,
+    baselineSlots: skipIdle ? [] : live,
     routineCats: Object.fromEntries(routines.map(r => [r.id, r.category])),
   };
-}
-
-/** plan_slot / log_entry 都建了 by_date 索引（stores.ts），一天几行，取回来就是当天切片 */
-async function byIndexDate<N extends 'plan_slot' | 'log_entry'>(name: N, date: string): Promise<RowOf<N>[]> {
-  return byIndex(name, 'by_date', date);
+  return { bundle, routines, report };
 }
 
 export interface DaySettle {
@@ -134,14 +148,21 @@ export interface DaySettle {
 }
 
 /** 一天还开着时的证据补充：再排/交付物/后继都只看这天之后（analytics §3.0）。 */
-async function gatherExtra(date: string, logs: LogEntryRow[]): Promise<Pick<ReconcileInput, 'laterSlots' | 'laterLogs' | 'medianLogCnt' | 'forgetRate'>> {
-  const [allSlots, allLogs, priors] = await Promise.all([all('plan_slot'), all('log_entry'), all('outcome_prior')]);
+async function gatherExtra(date: string): Promise<Pick<ReconcileInput, 'laterSlots' | 'laterLogs' | 'medianLogCnt' | 'forgetRate'>> {
+  const [laterSlots, allLogs, priors] = await Promise.all([
+    byIndex('plan_slot', 'by_date', IDBKeyRange.lowerBound(date, true)), all('log_entry'), all('outcome_prior'),
+  ]);
+  // 日期索引返回日期序，恢复原先 getAll 的主键序，保持多条顺延凭据的取舍一致。
+  laterSlots.sort((a, b) => indexedDB.cmp(a.id, b.id));
   const perDay = new Map<string, number>();
-  for (const l of allLogs) perDay.set(l.date, (perDay.get(l.date) ?? 0) + 1);
+  const laterLogs: LogEntryRow[] = [];
+  for (const log of allLogs) {
+    perDay.set(log.date, (perDay.get(log.date) ?? 0) + 1);
+    if (log.date > date) laterLogs.push(log);
+  }
   const prior = new Map(priors.map(p => [p.key, p.value]));
   return {
-    laterSlots: allSlots.filter(s => s.date > date),
-    laterLogs: allLogs.filter(l => l.date > date && !logs.includes(l)),
+    laterSlots, laterLogs,
     medianLogCnt: median([...perDay.values()]) ?? 0,
     forgetRate: prior.get('forget_rate') ?? undefined,
   };
@@ -157,10 +178,10 @@ export async function settleDay(date: string, opts: { confirm?: boolean; rollove
   for (let attempt = 0; attempt < 3; attempt++) {
     const prev = await get('diff_report', date);
     const bundle = await loadDay(date);
-    const extra = await gatherExtra(date, bundle.logs);
+    const extra = await gatherExtra(date);
     const input: ReconcileInput = {
       date, slots: bundle.slots, logs: bundle.logs, tasks: bundle.tasks,
-      outcomes: bundle.outcomes, routineCats: bundle.routineCats, ...extra,
+      outcomes: bundle.outcomes, routineCats: bundle.routineCats, archived: bundle.archived, ...extra,
     };
     const calculated = reconcileDay(input);
     const check = verifyAccounts(calculated, input);
@@ -169,7 +190,7 @@ export async function settleDay(date: string, opts: { confirm?: boolean; rollove
     const confirmedAt = prev?.confirmed_at ?? (opts.confirm ? now : null);
     const to = opts.rolloverTo;
     const revised = !!opts.confirm && !!prev?.rollover_checked && !!prev.needs_recompute;
-    const canCarry = !!to && !!confirmedAt && (!prev?.rollover_checked || revised) && !accountsBroken;
+    const canCarry = !bundle.archived && !!to && !!confirmedAt && (!prev?.rollover_checked || revised) && !accountsBroken;
     const kb = Number(await settingGet('kb_version')) || null;
     const stores: StoreName[] = ['diff_report', 'metric_bucket', 'metric_aspect', 'analysis_state', 'setting'];
     if (opts.reviewAt) stores.push('reminder_fire');
@@ -223,6 +244,7 @@ export async function settleDay(date: string, opts: { confirm?: boolean; rollove
         metrics_json: JSON.stringify(result.metrics),
         narrative: prev?.confirmed_at ? prev.narrative : result.narrative,
         confirmed_at: confirmedAt,
+        archived_review: bundle.archived || undefined,
         rollover_checked: canCarry || prev?.rollover_checked ? true : undefined,
         change_seq: prev?.change_seq ?? 0,
         version: (prev?.version ?? 0) + 1,
@@ -495,8 +517,12 @@ async function bumpOutcomePrior(): Promise<void> {
 export type { LoopItem as OpenItem, LoopStatus } from '../core/loops';
 
 export async function openLoops(ledger: string, limit = 20): Promise<OpenItem[]> {
-  const [slots, logs, tasks, outcomes, reports, routines] = await Promise.all([
-    all('plan_slot'), all('log_entry'), all('task'), all('outcome'), all('diff_report'), all('routine'),
+  return (await loopSnapshot(ledger)).active.slice(0, limit);
+}
+
+export async function loopSnapshot(ledger: string) {
+  const [slots, logs, tasks, outcomes, reports, routines, recovery] = await Promise.all([
+    all('plan_slot'), all('log_entry'), all('task'), all('outcome'), all('diff_report'), all('routine'), returnState(),
   ]);
   const cats = Object.fromEntries(routines.map(r => [r.id, r.category]));
   const ruled = new Map(outcomes.map(o => [o.plan_slot_id, o]));
@@ -522,7 +548,8 @@ export async function openLoops(ledger: string, limit = 20): Promise<OpenItem[]>
   }
   for (const s of past) {
     const t = s.task_id ? taskById.get(s.task_id) : null;
-    if (!t || booked.has(t.id) || t.deadline_completed_on || t.state === 'done' || t.state === 'dropped' || t.state === 'someday') continue;
+    if (!t || t.hold || booked.has(t.id) || t.deadline_completed_on || t.state === 'done' || t.state === 'dropped' || t.state === 'someday') continue;
+    if (s.date <= (t.recovered_through ?? '')) continue;
     const bucket = settledBuckets.get(s.id);
     if (s.shifted_to_date || forwarded.has(s.id)) continue;
     const rule = ruled.get(s.id)?.state;
@@ -541,7 +568,7 @@ export async function openLoops(ledger: string, limit = 20): Promise<OpenItem[]>
   // 这段窗口之前排过的事也不算「从没排过」：否则欠了三周的那件会从这一列里消失
   const everPlanned = new Set(slots.filter(s => s.date < ledger && s.task_id).map(s => s.task_id as string));
   for (const t of tasks) {
-    if (t.deadline_tracked || t.state !== 'ready' && t.state !== 'doing') continue;
+    if (t.hold || t.managed_step || t.target || t.cycle || t.deadline_tracked || t.state !== 'ready' && t.state !== 'doing') continue;
     if (booked.has(t.id) || everPlanned.has(t.id) || previouslyUsed.has(t.id)) continue;
     const due = t.due_date && t.due_date <= addDays(ledger, 1) ? t.due_date : null;
     out.push({
@@ -551,12 +578,12 @@ export async function openLoops(ledger: string, limit = 20): Promise<OpenItem[]>
     });
   }
   const rank = { overdue: 0, due: 1, partial: 2, missed: 2, unsettled: 3, never: 4 } as const;
-  return out
-    .sort((a, b) => rank[a.status] - rank[b.status]
+  out.sort((a, b) => rank[a.status] - rank[b.status]
       || (a.due_date ?? '9999-99-99').localeCompare(b.due_date ?? '9999-99-99')
       || (b.date ?? '').localeCompare(a.date ?? '')
-      || a.title.localeCompare(b.title, 'zh'))
-    .slice(0, limit);
+      || a.title.localeCompare(b.title, 'zh'));
+  const active = out.filter(row => !row.date || row.date > (recovery?.through ?? ''));
+  return { active, loops: out, slots, logs, tasks, outcomes, reports, recovery };
 }
 
 /**
@@ -564,9 +591,9 @@ export async function openLoops(ledger: string, limit = 20): Promise<OpenItem[]>
  */
 export async function previewDay(date: string, options?: { bundle: ReconcileBundle; deferRoutineMisses?: boolean }): Promise<ReconcileResult> {
   const bundle = options?.bundle ?? await loadDay(date);
-  const extra = await gatherExtra(date, bundle.logs);
+  const extra = await gatherExtra(date);
   return reconcileDay({ date, slots: bundle.slots, logs: bundle.logs, tasks: bundle.tasks, outcomes: bundle.outcomes,
-    routineCats: bundle.routineCats, deferRoutineMisses: options?.deferRoutineMisses, ...extra });
+    routineCats: bundle.routineCats, archived: bundle.archived, deferRoutineMisses: options?.deferRoutineMisses, ...extra });
 }
 
 export function reportItems(report: DiffReportRow): { items: DiffItem[]; unplanned: DiffItem[]; metrics: DayMetrics } {
@@ -603,7 +630,7 @@ export interface AuditRow { text: string; ok: boolean }
 
 export async function auditAccounts(date: string): Promise<{ ok: boolean; check: AccountCheck; rows: AuditRow[] }> {
   const bundle = await loadDay(date);
-  const extra = await gatherExtra(date, bundle.logs);
+  const extra = await gatherExtra(date);
   const input: ReconcileInput = { date, slots: bundle.slots, logs: bundle.logs, tasks: bundle.tasks, outcomes: bundle.outcomes, routineCats: bundle.routineCats, ...extra };
   const res = reconcileDay(input);
   const check = verifyAccounts(res, input);
@@ -630,9 +657,10 @@ export async function stalledBoard(from: string, to: string): Promise<StalledRow
   const acc = new Map<string, StalledRow>();
   const tasks = new Map((await all('task')).map(t => [t.id, t]));
   for (const r of reports) {
+    if (!r.confirmed_at || r.needs_recompute) continue;
     for (const it of reportItems(r).items) {
       if (!it.task_id) continue;
-      if (it.bucket !== 'missed' && it.bucket !== 'partial' && it.bucket !== 'dropped') continue;
+      if (tasks.get(it.task_id)?.hold || it.bucket !== 'missed' && it.bucket !== 'partial' && it.bucket !== 'dropped') continue;
       const cur = acc.get(it.task_id) ?? {
         task_id: it.task_id, title: it.title, shift_count: 0, missed_min: 0, times: 0, last_date: null, aspect: it.aspect_top,
       };

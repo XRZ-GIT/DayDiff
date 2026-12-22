@@ -11,7 +11,7 @@ export const priorityRank = (slot: Pick<PlanSlotRow, 'priority'>): number =>
 export const isPlanDone = (bucket?: Bucket): boolean =>
   bucket === 'done' || bucket === 'overrun' || bucket === 'early';
 
-export function needsPlanCheck(item: DiffItem): boolean {
+export function needsPlanCheck(item: Pick<DiffItem, 'bucket' | 'evidence'>): boolean {
   return item.bucket === 'unknown' ||
     (item.bucket === 'missed' && !item.evidence.some(evidence => evidence.signal === 'explicit_confirm'));
 }

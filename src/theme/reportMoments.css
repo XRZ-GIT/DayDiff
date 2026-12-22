@@ -1,0 +1,18 @@
+.report-discovery {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: var(--sp-3);
+  align-items: center;
+  text-align: start;
+  color: var(--accent);
+  background: var(--accent-soft);
+  padding: var(--sp-3) var(--pad-card);
+  border-radius: var(--r-card);
+  border: 1px solid var(--done-border);
+  cursor: pointer;
+}
+.report-discovery strong { font: 700 var(--fs-body) var(--f-display); }
+.report-discovery .task-title { display: block; color: var(--ink-1); margin-block-start: var(--sp-1); }
+.week-story__text { line-height: 1.8; overflow-wrap: anywhere; }
+.week-story > summary { font-family: var(--f-display); }
+.week-story ol { padding-inline-start: var(--sp-4); }

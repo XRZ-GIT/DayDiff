@@ -42,7 +42,7 @@ export function LlmPanel() {
 
   return (
     <div className="col gap8 llm-scope">
-      <p className="meta">模型可建议分类、关联和同类归并，也能协助报告复盘、识别查询条件、整理周报草稿。</p>
+      <p className="meta">模型可建议时段、分类、关联和同类归并，也能协助报告复盘、识别查询条件、整理周报草稿和编排每周生活故事。</p>
       <p className="meta">本机负责日期、时长、统计和结账。主动请求时，各入口会说明发送内容。采用建议由你确认。</p>
       <label className="field">
         <span className="field__label">建议服务</span>

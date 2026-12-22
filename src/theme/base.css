@@ -1,7 +1,4 @@
-/* 基座与原子件：只消费 tokens.css 的变量，出现裸 hex 即违反 §9
- * C2 的标题白名单（§4.3）：仅 .page-title / .card-title / .btn-lg / .chip-lg，且必须 ≥15px、≤12 字
- * 11-24 定 B 档之后，--f-display 本身已是无衬线栈（标题靠字号＋字重），衬线由 check.mjs「屏上无衬线」拦住
- */
+/* 基座与原子件使用 tokens.css 中的配色、字体和尺寸。 */
 
 *, *::before, *::after { box-sizing: border-box; }
 html, body, #root { height: 100%; }
@@ -25,21 +22,22 @@ a { color: var(--accent); text-decoration: none; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 
 /* 字号阶梯与字体分工（§4.3） */
-.page-title { font-family: var(--f-display); font-weight: 700; letter-spacing: -0.01em; font-size: var(--fs-page); line-height: var(--lh-title); }
-.card-title { font-family: var(--f-display); font-weight: 600; font-size: var(--fs-card); line-height: var(--lh-title); }
+.page-title { font-family: var(--f-display); font-weight: 600; font-size: var(--fs-page); line-height: var(--lh-title); }
+.card-title { font-weight: 650; font-size: var(--fs-body); line-height: var(--lh-title); }
 .meta { font-size: var(--fs-meta); color: var(--ink-2); }      /* 元信息＝13px + ink-2（6.58:1），不用 ink-3 */
 .muted { color: var(--ink-2); }
 .time, .dur, .metric, .tick, .num { font-family: var(--f-num); font-variant-numeric: tabular-nums; }
 .metric-lg { font-family: var(--f-num); font-variant-numeric: tabular-nums; font-size: var(--fs-num-lg); line-height: 1; }
 
-/* 卡片用细描边和留白，投影留给浮层 */
-.surface { background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-card); }
+/* 卡片用细描边和很轻的投影。 */
+.surface { background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-card); box-shadow: var(--sh-card); }
 .hairline-b { border-bottom: 1px solid var(--hairline); }
 .card {
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--r-card);
   padding: var(--pad-card);
+  box-shadow: var(--sh-card);
 }
 .pop { box-shadow: var(--sh-pop); border-radius: var(--r-sheet); }
 
@@ -90,8 +88,10 @@ a { color: var(--accent); text-decoration: none; }
   min-height: var(--tap); font-size: var(--fs-meta); font-weight: 550; text-align: center;
   overflow-wrap: anywhere;
 }
-.btn-lg, .chip-lg { font-family: var(--f-display); font-weight: 600; font-size: var(--fs-body); }
+.btn, .btn-lg { border-radius: var(--r-phone); border-color: var(--border-strong); }
+.btn-lg, .chip-lg { font-weight: 600; font-size: var(--fs-body); }
 .btn--primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+.btn--primary:hover:not(:disabled) { background: var(--accent-hover); border-color: var(--accent-hover); }
 .btn--warn { border-color: var(--warn-ink); color: var(--warn-ink); }
 .btn > svg, .chip > svg { flex: none; }
 .btn--text { color: var(--accent); background: transparent; border-color: transparent; }

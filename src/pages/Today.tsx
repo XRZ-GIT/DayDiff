@@ -1,28 +1,33 @@
+import { confirmConflict } from '../ui/decision';
 /**
  * 今日页（PRD §5 首屏）：一屏只回答「这段时间打算怎么花、实际花了没」。
  * 轴不可降级（design P1/P2）：空白日也要把底图和空隙画出来，只换一条文案。
  */
-import { useEffect, useRef, useState } from 'react';
-import { BookOpen, ChevronLeft, ChevronRight, ClipboardCheck, Clock, Flame, ListChecks, ListTodo, NotebookPen, Pause, Plus, Star } from 'lucide-react';
-import { dayView, nextScheduledBlock, promoteSlot, startTimer, stopTimer, todayLedger, timerState, type DayBlock, type DayView, type ListRow } from '../db/day';
-import { addDays, canReviewLedger, dayWord, formatDuration, localISODate, nowMinutes, PLAN_AHEAD_DAYS, toHM } from '../core/date';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
+import { BookOpen, ChevronLeft, ChevronRight, ClipboardCheck, Clock, ListChecks, PenLine, Pause, Plus } from 'lucide-react';
+import { existingSlot, retime, scheduleConflict } from '../db/timeline';
+import { duration } from '../core/timeline';
+import { taskAlarms } from '../core/management';
+import { pauseTimer, elapsedMinutes, dayView, discardTimer, startTimer, stopTimer, todayLedger, timerState, type DayBlock, type DayView } from '../db/day';
+import { addDays, canReviewLedger, dayWord, formatDuration, localISODate, nowMinutes, parseHM, PLAN_AHEAD_DAYS, toHM } from '../core/date';
 import { placeInWindow } from '../core/axis';
 import { planTarget, windowFrom, type PlanTarget } from '../core/quicklog';
 import { bucketLabel } from '../ui/TimeAxis';
 import { TimeAxis } from '../ui/TimeAxis';
 import { Ledger, Ribbon, ViewSwitch, type TodayMode } from '../ui/Ledger';
-import { BlockSheet, GapSheet, QuickSheet } from '../ui/sheets';
-import { ListTrack } from '../ui/ListTrack';
-import { priorityRank } from '../core/plan';
-import { MissMark, PriorityMark, ShiftMark } from '../ui/PlanPriority';
+
+import type { AdvancedEntry, Entry, Highlight, Preview } from '../ui/entry';
+import { BlockSheet, QuickSheet } from '../ui/sheets';
 import { OpenLoops } from '../ui/OpenLoops';
+import { recoveryQueue } from '../db/recovery';
+import { ReturnCard } from '../ui/ReturnCard';
 import { DeadlineTasks } from '../ui/DeadlineTasks';
 import type { LoopItem } from '../core/loops';
 import { NudgeBar, ReminderCenter } from '../ui/ReminderCenter';
 import { OverdueChecks } from '../ui/OverdueChecks';
 import { Sheet } from '../ui/sheet';
 import { EmptyState, LoadError, Section, Skeleton } from '../ui/bits';
-import { TaskPicker, type TaskSelection } from '../ui/TaskPicker';
+import type { TaskSelection } from '../ui/TaskPicker';
 import { Tour, markTourDismissed, tourDismissed } from '../ui/Tour';
 import { toast, undoable } from '../ui/toast';
 import { invalidate, runAction, useDayBook, useLive, useMinuteClock } from '../ui/live';
@@ -32,6 +37,11 @@ import { planNewTask, planTask, saveDeadlineTask, splitAndPlan } from '../db/tas
 import { readDayReport, recentMissCounts } from '../db/diff';
 import { all, count } from '../db/db';
 import type { PlanPriority } from '../types';
+
+const TaskPicker = lazy(() => import('../ui/TaskPicker').then(m => ({ default: m.TaskPicker })));
+const TodayQueue = lazy(() => import('../ui/TodayQueue'));
+const EntrySheet = lazy(() => import('../ui/EntrySheet').then(m => ({ default: m.EntrySheet })));
+const TodayConstraints = lazy(() => import('../ui/Constraints').then(m => ({ default: m.TodayConstraints })));
 
 const WHY: Record<string, string> = {
   low_trust: '还有没判定的计划，先不打分',
@@ -51,7 +61,7 @@ function dayNote(v: DayView): string {
 /** 今日视图偏好：和主题一样进 localStorage（UI 口味，不进备份，也不值得一次异步读） */
 const VIEW_KEY = 'daydiff.todayView';
 const readMode = (): TodayMode => {
-  try { return localStorage.getItem(VIEW_KEY) === 'axis' ? 'axis' : 'ledger'; } catch { return 'ledger'; }
+  try { const value = localStorage.getItem(VIEW_KEY); return value === 'axis' || value === 'compare' ? value : 'ledger'; } catch { return 'ledger'; }
 };
 
 export function TodayPage() {
@@ -70,7 +80,21 @@ export function TodayPage() {
     replaceRouteQuery('#/today', params);
   };
   const [quick, setQuick] = useState<{ start: number; end: number } | 'open' | null>(null);
-  const [gap, setGap] = useState<{ start: number; end: number } | null>(null);
+  const [entry, setEntry] = useState<Entry | null>(null);
+  const [selecting, setSelecting] = useState<Entry | null>(null);
+  const [preview, setPreview] = useState<Preview | null>(null);
+  const [highlight, setHighlight] = useState<Highlight | null>(null);
+  const [advanced, setAdvanced] = useState<AdvancedEntry>();
+  useEffect(() => { setSelecting(null); setEntry(null); setBlock(null); }, [date]);
+  function saved(id: string, target: string) {
+    if (date !== target) setDate(target);
+    setHighlight({ id, date: target, stamp: Date.now() });
+  }
+  useEffect(() => {
+    if (!highlight) return;
+    const timeout = window.setTimeout(() => setHighlight(null), 2400);
+    return () => window.clearTimeout(timeout);
+  }, [highlight]);
   const [block, setBlock] = useState<DayBlock | null>(null);
   const [more, setMore] = useState<DayBlock[]>([]);
   const [nudges, setNudges] = useState(false);
@@ -80,37 +104,25 @@ export function TodayPage() {
   const { data: view, ready, error } = useLive<DayView | null>(() => dayView(date), [date], null);
   const planFromNotification = query.get('plan');
   const focusFromNotification = query.has('focus');
-  useEffect(() => {
-    if (!ready || !view || view.date !== date || (!planFromNotification && !focusFromNotification)) return;
-    const timed = planFromNotification ? view.blocks.find(row => row.slot?.id === planFromNotification) : undefined;
-    if (timed) setBlock(timed);
-    else {
-      const target = (planFromNotification && document.getElementById('plan-' + planFromNotification)) ||
-        document.getElementById('today-focus');
-      target?.focus();
-      target?.scrollIntoView({ block: 'start' });
-    }
-    const params = routeQuery(window.location.hash);
-    params.delete('plan');
-    params.delete('focus');
-    replaceRouteQuery('#/today', params);
-  }, [ready, view, date, planFromNotification, focusFromNotification]);
   const { data: activeTimer } = useLive(timerState, [], null);
   const { data: misses } = useLive(() => recentMissCounts(date), [date], new Map<string, number>());
   const [elapsed, setElapsed] = useState(0);
   const act = useActions(date);
   const isToday = date === book;
+  const queue = useLive(async () => isToday ? recoveryQueue(book) : null, [book, isToday], null);
   // 提醒里的「去说清」开的是这一层（收集箱页删了），所以地址栏说了算
-  const [vagueCnt, setVagueCnt] = useState(0);
+  const { data: tasks } = useLive(() => all('task'), [], []);
+  const attention = new Set([
+    ...tasks.filter(t=>t.hold?.follow && t.hold.follow <= calendarDate && !t.deadline_completed_on && !t.finished_book).map(t=>'task:'+t.id),
+    ...taskAlarms(tasks,calendarDate).filter(a=>a.date===calendarDate).flatMap(a=>a.ids),
+  ]);
+  const vagueCnt = tasks.filter(t => t.state === 'vague' && !t.deadline_tracked).length;
   const pickFromLink = query.get('pick') === '1';
   const draftTitle = pickFromLink ? query.get('draft')?.trim() : '';
   const draftMinutes = Number(query.get('minutes'));
   useEffect(() => {
     if (pickFromLink && view?.editable && !view.settled) setPicking(true);
   }, [pickFromLink, view?.editable, view?.settled]);
-  useEffect(() => {
-    all('task').then(ts => setVagueCnt(ts.filter(t => t.state === 'vague' && !t.deadline_tracked).length));
-  }, [view]);
   // 三步示例只在「这本账还没动过」的那一刻判一次：第一步做完库里就有数据了，再判就等于把自己撤走
   const tourJudged = useRef(false);
   const [tourOn, setTourOn] = useState(false);
@@ -118,8 +130,8 @@ export function TodayPage() {
     if (!ready || !view || tourJudged.current) return;
     tourJudged.current = true;
     void (async () => {
-      const n = (await count('task')) + (await count('plan_slot')) + (await count('log_entry')) + (await count('routine'));
-      setTourOn(n === 0 && !tourDismissed());
+      const counts = await Promise.all([count('task'), count('plan_slot'), count('log_entry'), count('routine'), count('long_constraint')]);
+      setTourOn(counts.every(n => n === 0) && !tourDismissed());
     })();
   }, [ready, view]);
 
@@ -158,14 +170,14 @@ export function TodayPage() {
   useEffect(() => {
     if (!timerStart) return;
     const tick = () => {
-      const minutes = Math.max(0, Math.floor((Date.now() - new Date(timerStart).getTime()) / 60000));
+      const minutes = elapsedMinutes(activeTimer!);
       setElapsed(minutes);
       document.title = '计时 ' + formatDuration(minutes) + ' · DayDiff';
     };
     tick();
     const id = window.setInterval(tick, 1000);
     return () => { window.clearInterval(id); document.title = 'DayDiff · 计划-实际对账本'; };
-  }, [timerStart]);
+  }, [timerStart,activeTimer]);
 
   const switchMode = (m: TodayMode) => {
     setMode(m);
@@ -177,6 +189,7 @@ export function TodayPage() {
    * 弹层就再也打不开了（提醒与旧书签都走这个链接）。
    */
   function closePicker() {
+    setAdvanced(undefined);
     setPicking(false);
     setDeadlineEntry(false);
     const params = routeQuery(window.location.hash);
@@ -210,7 +223,7 @@ export function TodayPage() {
     };
     const onNew = () => {
       if (ahead) { toast('这天的账还没开，可以先排计划'); return; }
-      setQuick('open');
+      setEntry({ mode: 'log' });
     };
     const onDay = (e: Event) => {
       const n = addDays(date, (e as CustomEvent<number>).detail);
@@ -240,30 +253,10 @@ export function TodayPage() {
   const showTour = tourOn && view.is_today && !view.settled && !activeTimer;
   const blankGuide = showTour && !view.blocks.length && !view.timeless.length && !view.list_rows.length;
   const showDock = !!activeTimer || !blankGuide;
-  const untimed = view.list_rows.filter(r => r.slot.start_time == null);
-  const anchored = view.list_rows.filter(r => r.slot.start_time != null);
-  const focusPlans = [
-    ...view.list_rows.map(row => ({ slot: row.slot, title: row.task?.title ?? row.item?.title ?? '没绑事务的时段',
-      item: row.item, block: null, shifts: row.task?.shift_count ?? 0 })),
-    ...view.blocks.flatMap(block => block.kind === 'plan' && block.slot
-      ? [{ slot: block.slot, title: block.title, item: block.item, block, shifts: 0 }] : []),
-  ].map(row => ({ ...row, missed: misses.get(row.slot.task_id ?? '') ?? 0 }))
-    .filter(row => (priorityRank(row.slot) < 2 || row.missed >= 2 || row.shifts >= 2) &&
-      (!row.item || ['unknown', 'partial', 'missed'].includes(row.item.bucket)))
-    .sort((a, b) => priorityRank(a.slot) - priorityRank(b.slot) || b.shifts - a.shifts || b.missed - a.missed ||
-      (a.slot.start_time ?? '99:99').localeCompare(b.slot.start_time ?? '99:99'));
-  const upcoming = activeTimer ? undefined : nextScheduledBlock(view, nowMinutes(now));
-  const listFirst = !view.blocks.some(b => b.kind === 'plan' || b.kind === 'baseline');
-  const anytime = (untimed.length > 0 || anchored.length > 0) && <>
-    {untimed.length > 0 && <Section title="随时可做" icon={ListTodo} right={<span className="meta">{untimed.length} 件</span>}>
-      <ListTrack rows={untimed} date={date} settled={view.settled} misses={misses} completedLast onPromote={row => void promote(row, view.axis)} />
-    </Section>}
-    {anchored.length > 0 && <Section title="只定了开始时间" icon={Clock} right={<span className="meta">{anchored.length} 件</span>}>
-      <ListTrack rows={anchored} date={date} settled={view.settled} misses={misses} onPromote={row => void promote(row, view.axis)} />
-    </Section>}
-  </>;
+  const plannedIds = new Set([...view.list_rows.map(r => r.slot.task_id),
+    ...view.blocks.filter(b => b.kind === 'plan').map(b => b.task_id)].filter((id): id is string => !!id));
 
-  async function schedule(task: TaskSelection, target?: PlanTarget, refreshGaps = false, priority?: PlanPriority) {
+  async function schedule(task: TaskSelection, target?: PlanTarget, refreshGaps = false, priority?: PlanPriority, remind?: string) {
     const to = target?.date ?? date;
     if (to < book || to > addDays(book, PLAN_AHEAD_DAYS) || (await readDayReport(to))?.confirmed_at) {
       return { ok: false, reason: 'closed' } as const;
@@ -272,22 +265,36 @@ export function TodayPage() {
     const day = !target?.start_time && from != null ? (refreshGaps || to !== date ? await dayView(to) : view) : null;
     const land = day && from != null ? placeInWindow(day.axis.draw_gaps, from, target?.minutes ?? null) : null;
     const slot = {
-      priority,
+      priority, remind_at: remind,
       start_time: target?.start_time ?? (land ? toHM(land.start) : null),
       end_time: target?.end_time ?? (land?.end != null ? toHM(land.end) : null),
       minutes: target?.minutes ?? null,
       due_hint: target?.due_hint ?? null,
     };
+    if (slot.start_time) {
+      const current = await dayView(to);
+      const start = parseHM(slot.start_time);
+      const source = 'id' in task ? existingSlot(current.list_rows, task.id, start) : undefined;
+      const conflict = scheduleConflict(current, slot.start_time, slot.end_time, source?.id);
+      if (conflict && !await confirmConflict((target?.title ?? '这项计划') + ' · ' + conflict)) {
+        return { ok: false, reason: 'cancelled' } as const;
+      }
+      if (source) {
+        const result = await retime(source, { start, minutes: slot.end_time ? duration(start, parseHM(slot.end_time)) : slot.minutes,
+          priority: priority ?? source.priority ?? 'normal', remind: remind ?? source.remind_at });
+        return result ? { ok: true, ...result } as const : { ok: false, reason: 'duplicate' } as const;
+      }
+    }
     const opts = { due_date: target?.due_date };
     return 'id' in task ? planTask(task.id, to, slot, opts) : planNewTask(task, to, slot, opts);
   }
 
   return (
-    <div className={'page today-page' + (showDock ? ' page--dock' : '')}>
+    <div data-growth={view.growth} className={'page today-page' + (showDock ? ' page--dock' : '')}>
       <header className="today-heading">
         <button className="iconbtn" type="button" aria-label="前一天" onClick={() => setDate(addDays(date, -1))}><ChevronLeft size={18} /></button>
         <div className="today-heading__center">
-          <h1 className="page-title">{view.label} <span aria-hidden="true">·</span> <span className="num">{dateLabel}</span></h1>
+          <h1 className="page-title">{view.label} <span aria-hidden="true">·</span> {dateLabel}</h1>
           <p className="meta" aria-live="polite">
             {view.is_future ? '可以先排计划' : m.score != null
               ? '做成 ' + m.item_done_cnt + '/' + m.item_planned_cnt + ' 件 · 完成度 ' + m.score + '%'
@@ -311,7 +318,7 @@ export function TodayPage() {
           <button
             className="btn btn--primary"
             onClick={() => {
-              if (next.key === 'plan') { setPicking(true); return; }
+              if (next.key === 'plan') { setEntry({ mode: 'plan' }); return; }
               window.location.hash = '#/reconcile?d=' + date;
             }}
           >
@@ -324,74 +331,56 @@ export function TodayPage() {
         <Tour
           view={view}
           canReview={showReview}
-          onPlan={() => setPicking(true)}
-          onQuick={() => setQuick('open')}
+          onPlan={() => setEntry({ mode: 'plan' })}
+          onQuick={() => setEntry({ mode: 'log' })}
           onSettle={() => { window.location.hash = '#/reconcile?d=' + date; markTourDismissed(); setTourOn(false); }}
           onDismiss={() => { markTourDismissed(); setTourOn(false); }}
         />
       )}
 
+      {isToday && <ReturnCard data={queue.data} error={queue.error} book={book} key={'return-' + book} />}
+      {isToday && attention.size > 0 && <a className="card row spread" href={attention.size === 1 ?
+        '#/tasks?id='+encodeURIComponent([...attention][0].slice(5)) : '#/tasks?filter='+encodeURIComponent('待跟进')}>
+        <strong>跟进与截止 · {attention.size} 件</strong><span>查看 ›</span></a>}
       {isToday && <OverdueChecks key={date} view={view} now={now} />}
       <NudgeBar date={date} clock={clock} showDayClose={showReview} onOpen={() => setNudges(true)} />
 
       {activeTimer && (
-        <div className="card row spread timing">
+        <div className="card row wrap spread timing">
           <div className="col gap0">
             <span className="card-title task-title">{activeTimer.title}</span>
-            <span className="meta num">已 {formatDuration(elapsed)}　正在计时</span>
+            <span className="meta num">已 {formatDuration(elapsed)}　{activeTimer.paused ? '已暂停' : '正在计时'}</span>
           </div>
+          <button className="btn btn--sm" onClick={async()=>{
+            const undo = await pauseTimer(activeTimer);
+            if (undo) await undoable(activeTimer.paused ? '已继续计时' : '已暂停，期间不计时',undo);
+          }}>{activeTimer.paused ? '继续计时' : '暂停'}</button>
+          {!view.is_future && <button className="btn btn--sm" onClick={async()=>{
+            if (!activeTimer.paused) {
+              const undo = await pauseTimer(activeTimer);
+              if (!undo) return;
+              await undoable('原计时已暂停',undo);
+            }
+            setEntry({mode:'log'});
+          }}>记插入事项</button>}
+          <button className="btn btn--sm btn--text" type="button" onClick={async () => {
+            const revert = await discardTimer(activeTimer);
+            if (revert) await undoable('计时已取消，原计划保留', revert);
+          }}>取消计时</button>
         </div>
       )}
 
-      {isToday && <DeadlineTasks calendarDate={calendarDate} ledgerDate={book} onCreate={() => setDeadlineEntry(true)}
-        onPlan={canPlan ? async task => {
-          const result = await schedule({ id: task.id });
-          if (!result.ok || !result.revert) {
-            toast(result.reason === 'duplicate' ? '这件事已经排在今天的清单' : '这次无法排进今天的清单');
-            return;
-          }
-          await undoable('已排进今天的清单', result.revert);
-        } : undefined} />}
+      {!blankGuide && <Suspense fallback={<Skeleton rows={3} />}>
+      <TodayQueue key={date} view={view} wall={calendarDate} now={nowMinutes(now)} misses={misses}
+        due={tasks.filter(t => t.deadline_tracked && !t.deadline_completed_on && t.state !== 'dropped' && t.due_date &&
+          t.due_date <= calendarDate && !plannedIds.has(t.id)).length}
+        timeline={mode !== 'ledger'} selecting={!!selecting} jump={planFromNotification} focus={focusFromNotification}
+        onBlock={setBlock} onPromote={row => setEntry({ mode: 'plan', slot: row.slot, title: row.task?.title ?? row.item?.title,
+          task: row.task ?? undefined, start: row.slot.start_time ? parseHM(row.slot.start_time) : undefined, minutes: row.slot.minutes ?? undefined })}>
+      {mode === 'ledger' && view.blocks.length > 0 && <Ribbon view={view} />}
 
-      {!view.settled && focusPlans.length > 0 && <Section title="重点事项">
-        <ul className="list focus-plans" id="today-focus" tabIndex={-1}>{focusPlans.map(row => <li key={row.slot.id}>
-          <button type="button" className="focus-plan" data-priority={row.slot.priority} onClick={() => {
-            if (row.block) { setBlock(row.block); return; }
-            const entry = document.getElementById('plan-' + row.slot.id);
-            entry?.focus();
-            entry?.scrollIntoView({ block: 'nearest' });
-          }}>
-            <span className="icon-tile" data-tone={row.slot.priority === 'must' || row.missed >= 2 ? 'urgent' : 'info'}>
-              {row.slot.priority === 'must' || row.missed >= 2 ? <Flame size={18} aria-hidden="true" /> : <Star size={18} aria-hidden="true" />}
-            </span>
-            <span className="focus-plan__text">
-              <strong className="task-title">{row.title}</strong>
-              <span className="meta num">{row.slot.start_time
-                ? <><Clock size={12} aria-hidden="true" /> {row.slot.start_time}</> : '这天可做'}</span>
-            </span>
-            <span className="focus-plan__marks">
-              <PriorityMark priority={row.slot.priority} />
-              <ShiftMark count={row.shifts} />
-              <MissMark count={row.missed} />
-            </span>
-          </button>
-        </li>)}</ul>
-      </Section>}
-
-      {upcoming && <Section title="接下来" icon={Clock}>
-        <button type="button" className="card routine-entry" onClick={() => setBlock(upcoming)}>
-          <span className="routine-entry__next num">{toHM(upcoming.start)}</span>
-          <span className="task-title">{upcoming.title}</span>
-        </button>
-      </Section>}
-
-      {!blankGuide && <>
-      {listFirst && anytime}
-      {view.blocks.length > 0 && <Ribbon view={view} />}
-
-      {!view.is_future && (m.actual_min > 0 || m.item_done_cnt > 0) && (
-        <p className="meta today-recorded">已经记下{m.item_done_cnt > 0 ? ' · 做成 ' + m.item_done_cnt + ' 件' : ''}
-          {m.actual_min > 0 ? ' · 实际记录 ' + formatDuration(m.actual_min) : ''}</p>
+      {mode === 'ledger' && !view.is_future && m.actual_min > 0 && (
+        <p className="meta today-recorded">实际记录 {formatDuration(m.actual_min)}</p>
       )}
 
       <Section
@@ -400,20 +389,26 @@ export function TodayPage() {
         right={(
           <span className="row gap8">
             <ViewSwitch mode={mode} onChange={switchMode} />
-            <span className="meta num">可计划 {formatDuration(view.capacity_min)} · 计划 {formatDuration(view.planned_min)}</span>
+            {mode === 'ledger' && <span className="meta num">可计划 {formatDuration(view.capacity_min)} · 计划 {formatDuration(view.planned_min)}</span>}
           </span>
         )}
       >
+        {selecting && <div className="row spread card meta">点选空白时段
+          <button className="btn btn--sm" onClick={() => { setEntry(selecting); setSelecting(null); }}>返回编辑</button></div>}
         {mode === 'ledger' ? (
           <Ledger
             view={view}
-            onGap={(start, end) => (canPlan ? setGap({ start, end }) : toast('这天的计划已锁定'))}
+            onGap={(start, end) => setEntry({ mode: 'plan', start, minutes: Math.min(30, end - start) })}
             onBlock={setBlock}
           />
         ) : (
           <TimeAxis
             view={view}
-            onGap={(start, end) => (canPlan ? setGap({ start, end }) : toast('这天的计划已锁定'))}
+            compare={mode === 'compare'} preview={preview} highlight={highlight} picking={!!selecting}
+            onEntry={value => {
+              setEntry(selecting ? { ...selecting, start: value.start, minutes: value.framed ? value.minutes : selecting.minutes ?? value.minutes } : value);
+              setSelecting(null);
+            }} onSaved={saved}
             onBlock={setBlock}
             onMore={(_m, list) => setMore(list)}
           />
@@ -430,15 +425,27 @@ export function TodayPage() {
           <EmptyState
             title="这天还没有定时安排"
             hint="可以排一件事，或在「日常」里添加固定日程。"
-            action={<button className="btn btn--sm" onClick={() => setPicking(true)}>排第一件事</button>}
+            action={<button className="btn btn--sm" onClick={() => setEntry({ mode: 'plan' })}>排第一件事</button>}
           />
         )}
       </Section>
 
-      {!listFirst && anytime}
-      </>}
+      </TodayQueue>
+      </Suspense>}
 
-      {isToday && <OpenLoops book={book} misses={misses} scheduleDate={canPlan ? book : addDays(book, 1)}
+      {isToday && <div id="today-deadlines" tabIndex={-1}><DeadlineTasks planned={plannedIds} calendarDate={calendarDate} ledgerDate={book} onCreate={() => setDeadlineEntry(true)}
+        onPlan={canPlan ? async task => {
+          const result = await schedule({ id: task.id });
+          if (!result.ok || !result.revert) {
+            toast(result.reason === 'duplicate' ? '这件事已经排在今天的清单' : '这次无法排进今天的清单');
+            return;
+          }
+          await undoable('已排进今天的清单', result.revert);
+        } : undefined} /></div>}
+
+      {isToday && <Suspense fallback={null}><TodayConstraints date={date} /></Suspense>}
+
+      {isToday && <OpenLoops rows={(queue.data?.outstanding ?? []).filter(r => !r.task_id || !plannedIds.has(r.task_id))} book={book} misses={misses} scheduleDate={canPlan ? book : addDays(book, 1)}
         onPlace={it => void placeLoop(it)} onSplit={it => void splitLoop(it)} />}
 
       {canPlan && vagueCnt > 0 && (
@@ -449,42 +456,58 @@ export function TodayPage() {
 
       {showDock && <div className="action-dock today-dock" role="group" aria-label="今日操作">
         {activeTimer ? <>
-          {!view.is_future && <button className="btn" onClick={() => setQuick('open')}><NotebookPen size={15} aria-hidden="true" />记一笔</button>}
+          {!view.is_future && <button className="btn" onClick={() => setEntry({ mode: 'log' })}><PenLine size={15} aria-hidden="true" />记一笔</button>}
           <button className="btn btn--primary" onClick={() => void stopAndLog()}><Pause size={15} aria-hidden="true" />停止并入账</button>
         </> : <>
-          {canPlan && <button className={view.is_future ? 'btn btn--primary' : 'btn'} onClick={() => setPicking(true)}>
+          {canPlan && <button className={view.is_future ? 'btn btn--primary' : 'btn'} onClick={() => setEntry({ mode: 'plan' })}>
             <Plus size={15} aria-hidden="true" />排一件</button>}
-          {!view.is_future && <button className="btn btn--primary" onClick={() => setQuick('open')}>
-            <NotebookPen size={15} aria-hidden="true" />记一笔</button>}
-          {showReview && <a className="btn" href={'#/reconcile?d=' + date}>查看对账</a>}
+          {!view.is_future && <button className="btn btn--primary" onClick={() => setEntry({ mode: 'log' })}>
+            <PenLine size={15} aria-hidden="true" />记一笔</button>}
+          {showReview && <a className="btn btn--text" href={'#/reconcile?d=' + date}>查看对账</a>}
         </>}
       </div>}
 
       <QuickSheet
         open={quick !== null}
-        date={date}
+        date={advanced?.target.date ?? date}
         preset={quick && quick !== 'open' ? quick : null}
-        onClose={() => setQuick(null)}
+        initialText={advanced?.target.title}
+        initialMinutes={advanced?.target.minutes}
+        onClose={() => { setQuick(null); setAdvanced(undefined); }}
       />
-      <GapSheet open={!!gap && canPlan} date={date} gap={gap} onClose={() => setGap(null)} />
-      <BlockSheet open={!!block} block={block ? view.blocks.find(row => row.id === block.id) ?? block : null} date={date} cutHour={view.cut_hour} running={!!activeTimer} settled={view.settled} onClose={() => setBlock(null)} />
+      {entry && <Suspense fallback={null}><EntrySheet initial={entry} view={view} onClose={() => setEntry(null)} onSaved={saved}
+        onPreview={setPreview}
+        onAdvanced={(type, draft) => {
+          setAdvanced(draft); setEntry(null);
+          if (type === 'log') {
+            const { start_time, end_time } = draft.target;
+            setQuick(start_time && end_time ? { start: parseHM(start_time), end: parseHM(end_time) } : 'open');
+          }
+          else setPicking(true);
+        }}
+        onAxis={draft => {
+          setEntry(null); setSelecting(draft); switchMode('axis');
+          requestAnimationFrame(() => document.querySelector('.timeline')?.scrollIntoView({ block: 'center' }));
+        }} /></Suspense>}
+      <BlockSheet onEntry={value => { setBlock(null); setEntry(value); }} open={!!block} block={block ? view.blocks.find(row => row.id === block.id) ?? block : null} date={date} cutHour={view.cut_hour} running={!!activeTimer} activeId={activeTimer?.slot_id} settled={view.settled} onClose={() => setBlock(null)} />
       <ReminderCenter open={nudges} date={date} clock={clock} showDayClose={showReview} run={act} onClose={() => setNudges(false)} />
       <Sheet open={more.length > 0} title="这段时间挤不下了" hint="画不下的收在这里。" onClose={() => setMore([])}>
         <ul className="list">
           {more.map(b => (
             <li key={b.id} className="row spread">
-              <span className="task-title grow">{b.title}</span>
+              <button className="btn btn--text task-title grow" onClick={() => { setMore([]); setBlock(b); }}>{b.title}</button>
               <span className="meta num">{formatDuration(b.end - b.start)}{b.item ? ' · ' + bucketLabel(b.item.bucket) : ''}</span>
             </li>
           ))}
         </ul>
       </Sheet>
-      <TaskPicker
-        open={picking && canPlan || deadlineEntry}
+      {(picking && canPlan || deadlineEntry) && <Suspense fallback={null}><TaskPicker
+        open cutHour={view.cut_hour}
         date={date}
         calendarDate={calendarDate}
         canPlan={canPlan}
         startWithDeadline={deadlineEntry}
+        advanced={advanced}
         draftTitle={draftTitle || undefined}
         draftMinutes={Number.isInteger(draftMinutes) && draftMinutes > 0 && draftMinutes <= 1440 ? draftMinutes : undefined}
         gaps={view.axis.draw_gaps}
@@ -493,7 +516,7 @@ export function TodayPage() {
           const undo: (() => Promise<void>)[] = [];
           for (const one of lines) {
             try {
-              const target = planTarget(one, date, calendarDate);
+              const target = planTarget(one, date, calendarDate, view.cut_hour, nowMinutes(new Date()));
               const task = { title: target?.title ?? one };
               if (target?.deadline_only && target.due_date) {
                 const result = await runAction(() => saveDeadlineTask(task, target.due_date!));
@@ -523,8 +546,9 @@ export function TodayPage() {
           await undoable('已保存截止事项 · ' + due, result.revert);
         }}
         onPick={async (task, target, priority) => {
-          const r = await schedule(task, target, false, priority);
+          const r = await schedule(task, target, false, priority, priority === 'must' ? advanced?.remind : undefined);
           if (!r.ok) {
+            if (r.reason === 'cancelled') return;
             toast(r.reason === 'closed' ? '这个日期不能再排计划，请选当前账本或之后的日期'
               : r.reason === 'duplicate' ? '这件事已经排在这一天的同一时段'
                 : '这件事已不在列表里，请重新选择');
@@ -538,21 +562,9 @@ export function TodayPage() {
               : '的不定段时间'),
             r.revert!);
         }}
-      />
+      /></Suspense>}
     </div>
   );
-}
-
-/**
- * 清单轨的「排进时段」要说做到哪就做到哪：挑第一个装得下的空隙落进去，动完给撤销。
- * 塞不下时不硬排——宁可让用户先腾一格，也不要底图上多出一块压着别的事的格子。
- */
-async function promote(row: ListRow, axis: DayView['axis']): Promise<void> {
-  const need = row.slot.minutes ?? 25;
-  const gap = axis.draw_gaps.find(g => g.min >= need);
-  if (!gap) { toast(dayWord(row.slot.date, todayLedger()) + '没有装得下 ' + formatDuration(need) + ' 的空隙：先腾一格，或挪到别天'); return; }
-  const revert = await runAction(() => promoteSlot(row.slot.id, gap.start, need));
-  await undoable('已排进 ' + toHM(gap.start) + ' 的时段', revert);
 }
 
 interface NextStep { key: 'plan' | 'judge' | 'settle'; title: string; hint: string; cta: string }

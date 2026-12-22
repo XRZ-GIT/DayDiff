@@ -6,8 +6,9 @@
 import { Check, Plus, X } from 'lucide-react';
 import type { DayBlock, DayView } from '../db/day';
 import { formatDuration, toHM } from '../core/date';
-import { blockClass, blockMeta, bucketClass, bucketLabel, StateMark } from './TimeAxis';
+import { blockClass, blockMeta, bucketClass, planStatusLabel, StateMark } from './TimeAxis';
 import { PriorityMark } from './PlanPriority';
+import { isPlanDone } from '../core/plan';
 
 const MIN_GAP = 15;
 
@@ -98,8 +99,8 @@ export function Ledger({ view, onGap, onBlock }: LedgerProps) {
             </span>
             {(stacked.get(r.block.id) ?? 1) > 1 && <span className="chip chip-sm" title="同一时段还排了别的事">并 {(stacked.get(r.block.id) ?? 1)}</span>}
             {r.block.item && r.block.kind === 'plan' && !r.block.pendingRoutine && (
-              <span className={'chip chip-sm ' + bucketClass(r.block.item.bucket)}>
-                <StateMark bucket={r.block.item.bucket} />{bucketLabel(r.block.item.bucket)}
+              <span className={'chip chip-sm ' + (isPlanDone(r.block.item.bucket) ? 'plan-status--done' : bucketClass(r.block.item.bucket))}>
+                <StateMark bucket={isPlanDone(r.block.item.bucket) ? 'done' : r.block.item.bucket} />{planStatusLabel(r.block.item.bucket)}
               </span>
             )}
           </button>
@@ -155,13 +156,14 @@ export function Ribbon({ view }: { view: DayView }) {
   );
 }
 
-export type TodayMode = 'ledger' | 'axis';
+export type TodayMode = 'ledger' | 'axis' | 'compare';
 
 export function ViewSwitch({ mode, onChange }: { mode: TodayMode; onChange: (m: TodayMode) => void }) {
   return (
     <div className="seg" role="group" aria-label="今日视图">
       <button type="button" className="seg__btn" aria-pressed={mode === 'ledger'} onClick={() => onChange('ledger')}>流水账</button>
       <button type="button" className="seg__btn" aria-pressed={mode === 'axis'} onClick={() => onChange('axis')}>时间轴</button>
+      <button type="button" className="seg__btn" aria-pressed={mode === 'compare'} onClick={() => onChange('compare')}>对照</button>
     </div>
   );
 }

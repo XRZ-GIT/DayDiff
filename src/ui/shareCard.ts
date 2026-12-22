@@ -8,7 +8,7 @@
  */
 import { pctLabel } from '../core/report';
 import { formatDuration } from '../core/date';
-import { isNative, nativeSave } from '../core/native';
+import { exportFile } from './exportFile';
 
 export interface CardInput {
   label: string;
@@ -84,16 +84,9 @@ export function drawCard(canvas: HTMLCanvasElement, lines: CardLine[]): void {
 
 /** 触发下载；老浏览器拿不到 toBlob 就退回 dataURL */
 export function exportCard(lines: CardLine[], filename: string): void {
-  const c = document.createElement('canvas');
-  drawCard(c, lines);
-  if (isNative()) {
-    // dataURL 在 WebView 里同样落不了地，剥掉头部的 base64 交给文件系统
-    void nativeSave(filename, c.toDataURL('image/png').split(',')[1], 'base64')
-      .catch(e => window.alert('卡片没存下：' + String(e instanceof Error ? e.message : e)));
-    return;
-  }
-  const a = document.createElement('a');
-  a.download = filename;
-  a.href = c.toDataURL('image/png');
-  a.click();
+  void exportFile(filename, 'image/png', () => {
+    const c = document.createElement('canvas');
+    drawCard(c, lines);
+    return c.toDataURL('image/png').split(',')[1];
+  }, true);
 }

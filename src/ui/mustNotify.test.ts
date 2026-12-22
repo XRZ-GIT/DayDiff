@@ -2,6 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import type { LocalNotificationSchema } from '@capacitor/local-notifications';
 import { MUST_NOTIFY_SETTING, mustAlarms } from '../core/mustNotify';
 import { all, clearAll, get, settingSet } from '../db/db';
+import { createManaged,changeTask } from '../db/management';
 import { purgeSlot, shiftSlotToDate } from '../db/day';
 import { ruleOutcome } from '../db/diff';
 import { planNewTask, setPlanPriority, setPlanReminder } from '../db/task';
@@ -13,6 +14,7 @@ const bridge = vi.hoisted(() => ({
   pending: new Map<number, LocalNotificationSchema>(),
   delivered: new Map<number, LocalNotificationSchema>(),
   open: vi.fn(),
+  exact: false,
   allowed: true,
 }));
 
@@ -20,6 +22,7 @@ vi.mock('../core/native', () => ({
   isAndroid: () => true,
   nativeCheck: async () => bridge.allowed ? 'granted' : 'denied',
   loadNotifications: async () => ({
+    checkExactNotificationSetting: async () => ({ exact_alarm: bridge.exact ? "granted" : "denied" }),
     getPending: async () => ({ notifications: [...bridge.pending.values()] }),
     getDeliveredNotifications: async () => ({ notifications: [...bridge.delivered.values()].map(({ id, title, body }) => ({ id, title, body })) }),
     schedule: async ({ notifications }: { notifications: LocalNotificationSchema[] }) => {
@@ -44,6 +47,42 @@ afterEach(() => {
   bridge.delivered.clear();
   bridge.open.mockClear();
   bridge.allowed = true;
+  bridge.exact = false;
+});
+
+it('跟进与截止共用一次通知，打开详情，完成取消，撤销恢复，拒绝权限不重复',async()=>{
+  await clearAll();
+  await installKb(true,kbJson());
+  const cache = new Map<string,string>();
+  vi.stubGlobal('localStorage',{getItem:(key:string)=>cache.get(key)??null,setItem:(k:string,v:string)=>cache.set(k,v)});
+  vi.stubGlobal('window',{location:{hash:''},setTimeout:()=>0});
+  vi.useFakeTimers({toFake:['Date']});
+  vi.setSystemTime(new Date(2026,11,3,8,0));
+  const day='2026-12-03';
+  await settingSet(MUST_NOTIFY_SETTING,'1');
+  const result=await createManaged('交报告',{due_date:day,alerts:[0]});
+  const held=await changeTask(result.row,{action:'hold',kind:'waiting',follow:day,preview:[]},day,day);
+  await syncMustNotifications();
+  await syncMustNotifications();
+  expect(bridge.pending.size).toBe(1);
+  const notification=[...bridge.pending.values()][0];
+  expect(notification.schedule?.at).toEqual(new Date(2026,11,3,9,0));
+  bridge.exact = true;
+  await syncMustNotifications();
+  expect(bridge.pending.size).toBe(1);
+  expect(bridge.pending.get(notification.id)?.extra.signature).not.toBe(notification.extra.signature);
+  await listenMustNotifications();
+  await bridge.open.mock.calls[0][0]({actionId:'tap',notification});
+  expect(window.location.hash).toBe('#/tasks?id='+result.row.id);
+  const finished=await changeTask(held.row,{action:'finish',preview:[]},day,day);
+  await syncMustNotifications();
+  expect(bridge.pending.size).toBe(0);
+  await finished.revert();
+  await syncMustNotifications();
+  expect(bridge.pending.size).toBe(1);
+  bridge.allowed=false;
+  await syncMustNotifications();
+  expect(bridge.pending.size).toBe(0);
 });
 
 it('默认提前 15 分钟，未定时间合在 16:30，凌晨按账本日期换到次日', async () => {

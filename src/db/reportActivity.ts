@@ -1,4 +1,5 @@
 import type { Bucket, DiffItem, LogEntryRow, RoutineContext, RoutineRow, TaskRow } from '../types';
+import { returnState } from './returnState';
 import { addDays, diffDays, formatDuration, localISODate, parseHM, rangeDates, toHM, weekdayOf } from '../core/date';
 import { median, normalize } from '../core/normalize';
 import { completionRate } from '../core/reconcile';
@@ -334,7 +335,7 @@ function routinePeriod(routine: RoutineRow, dates: readonly string[], ctx: Routi
 
 export async function loadReportActivity(rows: readonly ActivityRow[], start: string, end: string, settledDates: readonly string[], reviewThrough = end) {
   const window = IDBKeyRange.bound(start, end);
-  const [tasks, logs, routines, slots, settings, labels, history] = await Promise.all([
+  const [tasks, logs, routines, slots, settings, labels, history, recovery, events, rulings] = await Promise.all([
     all('task'), byIndex('log_entry', 'by_date', window), all('routine'), byIndex('plan_slot', 'by_date', window),
     transact(['setting'], 'readonly', async tx => {
       const store = tx.objectStore('setting');
@@ -344,7 +345,8 @@ export async function loadReportActivity(rows: readonly ActivityRow[], start: st
       return { names, anchor: anchor?.value, weekStart: weekStart?.value };
     }),
     aspectLabels(),
-    rangeReports(addDays(end, -62), end),
+    rangeReports(addDays(end, -62), end), returnState(), byIndex('constraint_event', 'by_date', window),
+    byIndex('outcome', 'by_date_state', IDBKeyRange.bound([start, ''], [end, '\uffff'])),
   ]);
   const settled = new Set(settledDates);
   const logMap = new Map(logs.filter(log => settled.has(log.date)).map(log => [log.id, log]));
@@ -375,7 +377,34 @@ export async function loadReportActivity(rows: readonly ActivityRow[], start: st
     groups.set(key, group);
   }
   const dates = rangeDates(start, end);
-  const recurring = routines.map(routine => routinePeriod(routine, dates, ctx, settled, logged, outcomes)).filter(row => row.occurrences.length);
+  const achievements = tasks.flatMap(task => {
+    const date = task.deadline_completed_ledger ?? task.deadline_completed_on ?? task.finished_book ?? task.recovered_done_on;
+    if (!date || date < start || date > end) return [];
+    const label = task.finished_book ? '确认完成' : !task.deadline_completed_on || !task.due_date ? '补记完成'
+      : task.deadline_completed_on < task.due_date ? '提前完成' : task.deadline_completed_on > task.due_date ? '逾期完成' : '按时完成';
+    return [{ id: task.id, title: task.title, date, label }];
+  }).sort((a, b) => b.date.localeCompare(a.date));
+  const progress = tasks.flatMap(t=>{
+    const entries = (t.progress ?? []).filter(p=>p.date>=start && p.date<=end);
+    const amount = entries.reduce((sum,p)=>sum+(p.amount ?? 0),0);
+    if (!entries.length) return [];
+    return [{id:t.id,title:t.title,count:entries.length,amount,unit:t.target?.unit,dates:entries.map(p=>p.date)}];
+  });
+  const ledgerEntries = new Set([...logs.map(l => l.date), ...rulings.filter(row => row.decided_by === 'user').map(row => row.date)]);
+  const recorded = new Set([...settled, ...ledgerEntries, ...progress.flatMap(p=>p.dates), ...events.map(e => e.date), ...achievements.map(row => row.date)]);
+  const finishedDates = new Map(tasks.map(t => [t.id, t.deadline_completed_ledger ?? t.deadline_completed_on]));
+  const plans = new Set(slots.filter(s => {
+    const completed = finishedDates.get(s.task_id ?? '');
+    return s.source !== 'routine' && !s.shifted_to_date && (!completed || s.date <= completed);
+  }).map(s => s.date));
+  const states = new Map(dates.map(date => [date, settled.has(date) ? '已结账'
+    : !plans.has(date) && !ledgerEntries.has(date) ? recorded.has(date) ? '已记录 · 无需结账' : '未记录'
+    : date <= (recovery?.through ?? '') ? '已归档 · 未确认' : '待结账']));
+  const coverage = { states, recorded: recorded.size, pending: dates.filter(d => states.get(d) === '待结账').length, blank: dates.filter(d => states.get(d) === '未记录').length,
+    archived: dates.filter(d => states.get(d) === '已归档 · 未确认').length };
+  const activeDates = dates.filter(d => !recovery || d >= recovery.book || settled.has(d) ||
+    (d > recovery.through && ledgerEntries.has(d)));
+  const recurring = routines.map(routine => routinePeriod(routine, activeDates, ctx, settled, logged, outcomes)).filter(row => row.occurrences.length);
   const past = history.filter(row => row.confirmed_at && !row.needs_recompute).flatMap(row => {
     const snapshot = reportItems(row);
     return [...snapshot.items, ...snapshot.unplanned].map(item => ({ ...item, date: row.date }));
@@ -385,7 +414,7 @@ export async function loadReportActivity(rows: readonly ActivityRow[], start: st
     new Set(routines.filter(row => !row.archived_at && (!row.end_date || row.end_date >= end)).map(row => normalize(row.title))));
   const taskRows = taskHistory(rows);
   return {
-    patterns, recurring, groups: [...groups.values()].sort((a, b) => b.actualMin - a.actualMin || b.plannedMin - a.plannedMin),
+    progress, achievements, coverage, patterns, recurring, groups: [...groups.values()].sort((a, b) => b.actualMin - a.actualMin || b.plannedMin - a.plannedMin),
     groupNames, separateTitles, titles: [...new Set(rows.map(row => row.title))], history: taskRows,
     reviews: reviewChoices(patterns, taskRows, await reviewResolvedDates(taskRows, tasks, end, reviewThrough)),
   };

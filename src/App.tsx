@@ -5,32 +5,37 @@
  * 收集箱（#/inbox）已删：录入与补齐合进「排一件事」，旧链接落回今日页。
  */
 import { Suspense, lazy, useEffect, useRef, useState } from 'react';
-import { CalendarDays, CheckSquare, LayoutGrid, Settings as SettingsIcon, Sun, X } from 'lucide-react';
+import { BarChart3, LayoutGrid, ListChecks, Settings as SettingsIcon, Sun, X } from 'lucide-react';
 import { TodayPage } from './pages/Today';
-import { RoutinesPage } from './pages/Routines';
-import { ReconcilePage } from './pages/Reconcile';
+
 import { ensureSettings } from './db/db';
+import { enterBook } from './db/returnState';
 import { primeCutHour, todayLedger } from './db/day';
 import { rolloverYesterday } from './db/diff';
 import { primeAlarms } from './ui/alarm';
-import { isAndroid } from './core/native';
+import { DecisionHost } from './ui/decision';
+import { isAndroid, syncSystemBars } from './core/native';
 import { seedDemo } from './db/demo';
 import { ensureDetectors } from './db/insight';
 import { ensureReminders } from './db/notify';
 import { installKb } from './kb/loader';
 import { settlementToast, ToastHost, toast } from './ui/toast';
 import { LoadError, Skeleton } from './ui/bits';
-import { invalidate, useDayBook, useLive, useLiveVersion } from './ui/live';
+import { onForeground, invalidate, useDayBook, useLive, useLiveVersion } from './ui/live';
 import { useHash } from './ui/route';
 
+const loadReconcile = () => import('./pages/Reconcile');
+const ReconcilePage = lazy(() => loadReconcile().then(m => ({ default: m.ReconcilePage })));
+const TasksPage = lazy(() => import('./pages/Tasks'));
 const ReportPage = lazy(() => import('./pages/Report').then(m => ({ default: m.ReportPage })));
+const RoutinesPage = lazy(() => import('./pages/Routines').then(m => ({ default: m.RoutinesPage })));
 const SettingsPage = lazy(() => import('./pages/Settings').then(m => ({ default: m.SettingsPage })));
 
 const TABS = [
-  { hash: '#/today', label: '今日', icon: Sun },
-  { hash: '#/routine', label: '日常', icon: LayoutGrid },
-  { hash: '#/reconcile', label: '对账', icon: CheckSquare },
-  { hash: '#/report', label: '报告', icon: CalendarDays },
+  { hash: '#/today', label: '今天', icon: Sun },
+  { hash: '#/tasks', label: '事务', icon: LayoutGrid },
+  { hash: '#/reconcile', label: '对账', icon: ListChecks },
+  { hash: '#/report', label: '报告', icon: BarChart3 },
 ] as const;
 
 const fire = (name: string, detail?: unknown) => window.dispatchEvent(new CustomEvent(name, { detail }));
@@ -63,6 +68,7 @@ function useShortcuts() {
 }
 
 export function App() {
+  useEffect(syncSystemBars, []);
   const hash = useHash();
   const lastPage = useRef('#/today');
   // 界面上没有「载入演示数据」了：只有地址带 ?demo=1 时铺一次，铺完把参数擦掉（用户 11-25）
@@ -96,8 +102,9 @@ export function App() {
     await ensureReminders();
     await ensureDetectors();
     await primeCutHour();
+    await enterBook(todayLedger());
     return true;
-  }, [], false);
+  }, [book], false);
   useEffect(() => {
     if (!booted || bootError) return;
     void rolloverYesterday(book)
@@ -114,7 +121,6 @@ export function App() {
     let active = true;
     let remove: (() => Promise<void>) | undefined;
     const sync = () => {
-      if (document.visibilityState === 'hidden') return;
       void import('./ui/mustNotify').then(module => module.syncMustNotifications()).catch(console.error);
     };
     void import('./ui/mustNotify').then(async module => {
@@ -123,13 +129,11 @@ export function App() {
       if (active) remove = () => listener.remove();
       else await listener.remove();
     }).catch(console.error);
-    window.addEventListener('focus', sync);
-    document.addEventListener('visibilitychange', sync);
+    const unsubscribe = onForeground(sync);
     return () => {
       active = false;
       if (remove) void remove().catch(console.error);
-      window.removeEventListener('focus', sync);
-      document.removeEventListener('visibilitychange', sync);
+      unsubscribe();
     };
   }, [booted, bootError]);
 
@@ -147,7 +151,9 @@ export function App() {
 
   // '#/inbox' 是删掉的那一页（提醒与旧书签还指着它）：落回今日页，别留白屏
   const page = hash.split('?')[0] === '#/inbox' ? '#/today' : hash.split('?')[0];
-  const Current = page === '#/report' ? ReportPage : page === '#/settings' ? SettingsPage :
+  // 首页可用后预热对账页，联网打开后仍能离线对账。
+  useEffect(() => { if (booted) void loadReconcile().catch(() => undefined); }, [booted]);
+  const Current = page === '#/tasks' ? TasksPage : page === '#/report' ? ReportPage : page === '#/settings' ? SettingsPage :
     page === '#/routine' ? RoutinesPage : page === '#/reconcile' ? ReconcilePage : TodayPage;
   useEffect(() => {
     if (TABS.some(tab => tab.hash === page)) lastPage.current = page === '#/today' && hash.startsWith('#/inbox') ? page : hash;
@@ -157,14 +163,20 @@ export function App() {
   return (
     <div className="shell">
       <header className="topbar">
-        <svg className="topbar__mark" viewBox="0 0 24 24" role="img" aria-label="DayDiff：计划与实际对得上">
-          <rect x="2.6" y="2.6" width="18.8" height="18.8" rx="6" className="mark-box" />
-          <path d="M12 5.2v13.6" className="mark-div" />
-          <path d="M6.2 12h4.2M8.3 9.9v4.2" className="mark-plan" />
-          <path d="M14.4 12.7l1.9 1.9 3.1-4" className="mark-actual" />
-        </svg>
-        <span className="topbar__brand">DayDiff</span>
-        <span className="topbar__date num">{ledgerLabel(book)}</span>
+        <a className="topbar__home" href="#/today" aria-label="DayDiff，回到今天">
+          <span className="topbar__mark">
+            <svg width="26" height="26" viewBox="0 0 32 32" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M7 28h18M16 28v-8C16 15 11 13 4 13q1 9 12 9M16 21Q16 12 28 12Q27 21 16 21Z" />
+              <path className="sprout-leaf" d="M16 20v-6Q16 7 26 5Q25 13 16 14Z" />
+              <path className="sprout-bud" d="M16 14Q7 13 6 5Q16 7 16 14Z" />
+              <path className="sprout-bloom" fill="currentColor" stroke="none" d="M16 10C16 7 9 7 12 4q1-1 2 0a2 2 0 0 1 4 0q1-1 2 0C23 7 16 7 16 10Z" />
+            </svg>
+          </span>
+          <span className="topbar__text">
+            <span className="topbar__brand">DayDiff</span>
+            <span className="topbar__date num">{ledgerLabel(book)}</span>
+          </span>
+        </a>
         <span className="grow" />
         {offline && <span className="offline-flag">离线中，本地已存</span>}
         {page === '#/settings'
@@ -172,7 +184,7 @@ export function App() {
           : <a className="iconbtn topbar__action" href="#/settings" aria-label="设置"><SettingsIcon size={17} aria-hidden="true" /></a>}
       </header>
 
-      <main className="main">
+      <main className="main" tabIndex={-1}>
         {bootError ? (
           <div className="page"><LoadError retry={invalidate} /></div>
         ) : !booted ? (
@@ -186,14 +198,15 @@ export function App() {
 
       <nav className="tabbar" aria-label="主导航">
         {TABS.map(t => (
-          <a key={t.hash} href={t.hash} aria-current={page === t.hash ? 'page' : undefined}>
-            <span className="tabbar__icon"><t.icon size={17} aria-hidden="true" /></span>
+          <a key={t.hash} href={t.hash} aria-current={page === t.hash || page === '#/routine' && t.hash === '#/tasks' ? 'page' : undefined}>
+            <span className="tabbar__icon"><t.icon size={21} aria-hidden="true" /></span>
             {t.label}
           </a>
         ))}
       </nav>
 
       <ToastHost />
+      <DecisionHost />
     </div>
   );
 }

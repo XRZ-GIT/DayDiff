@@ -3,20 +3,24 @@
  * 几何在 core/axis（纯函数），这里只把库里的行拼成它要的形态，并提供页面上每个按钮对应的写。
  * 破坏性动作一律返回 revert()：撤销只做一次、就在 toast 里（design §1 P4、§2 点击预算）。
  */
+import { restoreRemoved, trashKey } from './trash';
+import { growthStage } from '../core/moments';
 import type { AxisItem, DayAxis } from '../core/axis';
 import { buildAxis } from '../core/axis';
 import type { DiffItem, LogEntryRow, PlanSlotRow, TaskRow } from '../types';
 import { addDays, dayKeyFor, dayWord, isValidDate, ledgerClockAt, localISODate, MINUTES_PER_DAY, nowMinutes, offsetOfMinute, parseHM, toHM } from '../core/date';
+import { stepRange } from '../core/timeline';
 import { needsPlanCheck, planCheckAt } from '../core/plan';
 import { parseQuick, quickPreviewLabel, type QuickParse } from '../core/quicklog';
 import { normalize } from '../core/normalize';
-import { all, asSlot, byIndex, del, get, markReportsChanged, put, settingGet, transact } from './db';
-import { loadDay, previewDay, readDayReport } from './diff';
+import { asSlot, byIndex, del, get, markReportsChanged, put, settingGet, transact } from './db';
+import { loadDayData, previewDay } from './diff';
 import { createTask, planTask } from './task';
 import { isBaselineLog, isBaselineSlot, planMinutes } from '../core/reconcile';
 import type { DayMetrics } from '../core/reconcile';
 
 export interface DayBlock extends AxisItem {
+  task?: TaskRow | null;
   slot?: PlanSlotRow;
   log?: LogEntryRow;
   /**
@@ -33,7 +37,7 @@ export interface DayBlock extends AxisItem {
 
 export interface ListRow { slot: PlanSlotRow; task: TaskRow | null; item?: DiffItem }
 
-export interface TimerState { slot_id: string; task_id: string | null; title: string; started_min: number; started_at: string; date?: string }
+export interface TimerState { paused?:boolean; segments?:[number,number][]; resumed?:number; slot_id: string; task_id: string | null; title: string; started_min: number; started_at: string; date?: string }
 
 export interface DayView {
   date: string;
@@ -59,6 +63,7 @@ export interface DayView {
   capacity_capped: boolean;
   planned_min: number;
   load: number | null;
+  growth: number;
   metrics: DayMetrics;
   unknown_cnt: number;
   /** 这天结过账没有：「下一步」条靠它决定是催判定还是催结账 */
@@ -113,8 +118,8 @@ function clockSpan(start_time: string, end_time: string) {
  */
 export async function dayView(date: string, today?: string, now?: Date): Promise<DayView> {
   const instant = now ?? new Date();
-  const [cut, bundle, cap, timer, report] = await Promise.all([
-    cutHour(), loadDay(date), settingGet('plan_capacity_per_day'), timerState(), readDayReport(date),
+  const [cut, { bundle, routines: routineRows, report }, cap, timer] = await Promise.all([
+    cutHour(), loadDayData(date), settingGet('plan_capacity_per_day'), timerState(),
   ]);
   const ref = today ?? dayKeyFor(instant, cut);
   const clock = nowMinutes(instant);
@@ -126,9 +131,7 @@ export async function dayView(date: string, today?: string, now?: Date): Promise
   const taskById = new Map(bundle.tasks.map(t => [t.id, t]));
   const itemBySlot = new Map(rec.items.map(i => [i.plan_slot_id ?? '', i]));
   const itemByLog = new Map(rec.items.flatMap(i => i.log_ids.map(id => [id, i] as const)));
-  const logIdsInPlan = new Set(rec.items.flatMap(i => i.log_ids));
-
-  const routines = new Map((await all('routine')).map(r => [r.id, r]));
+  const routines = new Map(routineRows.map(r => [r.id, r]));
   const blocks: DayBlock[] = [];
   /** 只记了时长、没写时段的实录：不进轴（没有几何可画），但必须在流水账里看得见，否则它就是一条删不掉的记录 */
   const timeless: DayBlock[] = [];
@@ -139,7 +142,7 @@ export async function dayView(date: string, today?: string, now?: Date): Promise
     timeless.push({ start: 0, end: 0, start_time: null, end_time: null, minutes: 0, planned_min: 0, col: -1, cols: 1, overflow: false, ...over } as DayBlock);
   };
 
-  const cats = Object.fromEntries([...routines.values()].map(r => [r.id, r.category]));
+  const cats = bundle.routineCats;
   for (const b of bundle.baselineSlots) {
     const rid = b.id.split(':')[2];
     const routine = routines.get(rid);
@@ -152,7 +155,14 @@ export async function dayView(date: string, today?: string, now?: Date): Promise
       locked: routine?.locked === 1, task_id: null, minutes: b.minutes ?? 0,
     });
   }
-  for (const s of bundle.slots) {
+  // 保留对账凭据以支持恢复，取消的排期不占用时间轴或清单。
+  const visibleSlots = bundle.slots.filter(s => {
+    const task = s.task_id && taskById.get(s.task_id);
+    if (!task) return true;
+    const ended = task.deadline_completed_ledger ?? task.deadline_completed_on ?? task.finished_book;
+    return !ended || date < ended;
+  });
+  for (const s of visibleSlots) {
     if (!s.start_time || !s.end_time) continue;
     if (isBaselineSlot(s, cats)) continue;                     // 上课/排班/通勤那批画在上面，别画两遍
     if (itemBySlot.get(s.id)?.shifted_to) continue;
@@ -166,9 +176,19 @@ export async function dayView(date: string, today?: string, now?: Date): Promise
     push({
       id: s.id, kind: 'plan', title: task?.title ?? routine?.title ?? '没绑事务的时段', task_id: s.task_id ?? null,
       ...timing,
-      minutes, planned_min: minutes, slot: s, item,
+      minutes, planned_min: minutes, slot: s, item, task,
       pendingRoutine: pending ? (ahead ? '待开始' : '待记录') : undefined,
     });
+  }
+  // 先按归属缩小范围，同一归属内仍按原顺序取首个覆盖足够的时段。
+  const plans = new Map<DiffItem['plan_slot_id'] | undefined, DayBlock[]>();
+  const baselines = new Map<DayBlock['routine_id'], DayBlock[]>();
+  for (const block of blocks) {
+    const index = block.kind === 'plan' ? plans : baselines;
+    const key = block.kind === 'plan' ? block.item?.plan_slot_id : block.routine_id;
+    const group = index.get(key);
+    if (group) group.push(block);
+    else index.set(key, [block]);
   }
   for (const l of bundle.logs) {
     const task = l.task_id ? taskById.get(l.task_id) ?? null : null;
@@ -188,19 +208,18 @@ export async function dayView(date: string, today?: string, now?: Date): Promise
     // 归谁先看对账怎么说（log_ids 是判据），几何只是校验：判成同一件事的两块不许各画一遍
     const owner = itemByLog.get(l.id);
     const host = owner
-      ? blocks.find(b => b.kind === 'plan' && b.item?.plan_slot_id === owner.plan_slot_id && covers(b))
+      ? plans.get(owner.plan_slot_id)?.find(covers)
       : undefined;
-    if (host) { host.logs = [...(host.logs ?? []), l]; continue; }
+    if (host) { (host.logs ??= []).push(l); continue; }
 
     // 上课/通勤的实录走底图那条题，落进「实录」层：它没对上计划，但更不是计划外（PRD §3.1 底图不占额度）
     const fromRoutine = !task && isBaselineLog(l, cats) ? routines.get(l.routine_id ?? '') : undefined;
     if (fromRoutine) {
-      const base = blocks.find(b => b.kind === 'baseline' && b.routine_id === l.routine_id && covers(b));
-      if (base) { base.logs = [...(base.logs ?? []), l]; continue; }
+      const base = baselines.get(l.routine_id)?.find(covers);
+      if (base) { (base.logs ??= []).push(l); continue; }
     }
-    const matched = logIdsInPlan.has(l.id);
     push({
-      id: l.id, kind: matched || fromRoutine ? 'actual' : 'unplanned',
+      id: l.id, kind: owner || fromRoutine ? 'actual' : 'unplanned',
       title: task?.title ?? l.note ?? fromRoutine?.title ?? '没写内容的记录', task_id: l.task_id ?? null,
       ...timing, minutes: l.minutes ?? (end - start), log: l,
       item: owner,
@@ -213,8 +232,10 @@ export async function dayView(date: string, today?: string, now?: Date): Promise
     start_time: b.start_time, end_time: b.end_time, planned_min: b.planned_min, locked: b.locked,
   }));
   const axis = buildAxis(axisSources, { maxCols: 3 });
+  const placements = new Map<string, AxisItem>();
+  for (const item of axis.items) if (!placements.has(item.id)) placements.set(item.id, item);
   for (const b of blocks) {
-    const placed = axis.items.find(i => i.id === b.id);
+    const placed = placements.get(b.id);
     // 轴没收下这块（时段不合法）→ 交给＋N 胶囊，不许悄悄画在 0 列上压住别的块
     if (placed) { b.col = placed.col; b.cols = placed.cols; b.overflow = placed.overflow; }
     else b.overflow = true;
@@ -222,7 +243,7 @@ export async function dayView(date: string, today?: string, now?: Date): Promise
 
   // 清单行的两种「没占时间格」：连钟点都没有（明天要开会），和只有钟点没有区间（下午两点开会）。
   // 后者不进轴——一个点画不成一块，硬给它一个区间就是替用户编他会开多久。
-  const list_rows: ListRow[] = bundle.slots
+  const list_rows: ListRow[] = visibleSlots
     .filter(s => (s.planned_mode !== 'timed' || !s.end_time) && s.source !== 'routine' && !itemBySlot.get(s.id)?.shifted_to)
     .map(s => ({ slot: s, task: s.task_id ? taskById.get(s.task_id) ?? null : null, item: itemBySlot.get(s.id) }))
     .sort((a, b) => (a.slot.start_time ?? '99:99').localeCompare(b.slot.start_time ?? '99:99'));
@@ -236,6 +257,7 @@ export async function dayView(date: string, today?: string, now?: Date): Promise
     axis, blocks, timeless, list_rows,
     free_min: axis.free_min, capacity_min, capacity_capped: capacity_min < axis.free_min,
     planned_min: axis.planned_min, load: axis.load,
+    growth: date === ref ? growthStage(date, rec.items, bundle.tasks) : 0,
     metrics: rec.metrics, unknown_cnt: rec.metrics.unknown_cnt - pendingRoutineCount,
     settled: !!report?.confirmed_at,
     confirmedAt: report?.confirmed_at,
@@ -253,6 +275,20 @@ export function nextScheduledBlock(view: DayView, nowMin = view.now_min): DayBlo
     .filter(block => (block.kind === 'baseline' || block.kind === 'plan') && offset(block) >= now &&
       (!block.item || block.item.bucket === 'unknown'))
     .sort((a, b) => offset(a) - offset(b))[0];
+}
+
+export function nextAppointment(view: DayView, nowMin: number) {
+  const block = nextScheduledBlock(view, nowMin);
+  const offset = (m: number) => offsetOfMinute(m, view.cut_hour);
+  const now = offset(nowMin);
+  let next = block ? { start: block.start, title: block.title, slot: block.slot, block: block as DayBlock | null } : undefined;
+  if (view.is_today) for (const { slot, task, item } of view.list_rows) {
+    if (!slot.start_time || item && item.bucket !== 'unknown' || slot.id === view.timer?.slot_id) continue;
+    const start = parseHM(slot.start_time);
+    if (offset(start) < now || next && offset(next.start) <= offset(start)) continue;
+    next = { start, title: task?.title ?? item?.title ?? '定时事项', slot, block: null };
+  }
+  return next;
 }
 
 export function overduePlanChecks(view: DayView, now: Date) {
@@ -321,7 +357,7 @@ export async function plannedTaskChoices(date: string): Promise<PlannedTaskChoic
   const slots = await byIndex('plan_slot', 'by_date', date);
   const ids = new Set(slots.flatMap(slot => slot.source === 'manual' && slot.task_id && !slot.shifted_to_date ? [slot.task_id] : []));
   const tasks = await Promise.all([...ids].map(id => get('task', id)));
-  return tasks.flatMap(task => task && task.state !== 'dropped' ? [{ id: task.id, title: task.title }] : []);
+  return tasks.flatMap(task => task && !task.deadline_completed_on && task.state !== 'dropped' ? [{ id: task.id, title: task.title }] : []);
 }
 
 export function exactPlannedTask(title: string, choices: readonly PlannedTaskChoice[]): PlannedTaskChoice | null {
@@ -331,7 +367,7 @@ export function exactPlannedTask(title: string, choices: readonly PlannedTaskCho
   return matches.length === 1 ? matches[0] : null;
 }
 
-export interface QuickInput { date: string; text: string; start_min: number | null; end_min: number | null; minutes: number; task_id: string | null; kind?: LogEntryRow['kind'] }
+export interface QuickInput { routine_id?: string | null; date: string; text: string; start_min: number | null; end_min: number | null; minutes: number; task_id: string | null; kind?: LogEntryRow['kind'] }
 
 export function validManualLogMinutes(minutes: number): boolean {
   return Number.isInteger(minutes) && minutes >= 1 && minutes <= MINUTES_PER_DAY;
@@ -342,7 +378,7 @@ function quickLogRow(i: QuickInput): LogEntryRow {
   const now = new Date().toISOString();
   return {
     id: 'l_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
-    date: i.date, task_id: i.task_id, routine_id: null,
+    date: i.date, task_id: i.task_id, routine_id: i.routine_id ?? null,
     start_time: i.start_min == null ? null : toHM(i.start_min),
     end_time: i.end_min == null ? null : toHM(i.end_min % 1440),
     minutes: Math.max(1, i.minutes), kind: i.kind ?? 'work',
@@ -375,16 +411,26 @@ export async function recordListLog(row: ListRow, minutes: number) {
 
 /** 改一条实录的时长/时段：只动写进来的那几个字段，撤销还原整行 */
 export async function editLog(id: string, patch: Partial<LogEntryRow>): Promise<(() => Promise<void>) | null> {
-  const cur = await get('log_entry', id);
-  if (!cur) return null;
-  const before = { ...cur };
-  const next: LogEntryRow = { ...cur, ...patch, updated_at: new Date().toISOString() };
-  if (patch.start_time != null && patch.end_time != null) {
-    const d = parseHM(patch.end_time) - parseHM(patch.start_time);
-    next.minutes = d > 0 ? d : d + 1440;
-  }
-  await put('log_entry', next);
-  return async () => { await put('log_entry', before); };
+  const change = await transact(['log_entry','diff_report'], 'readwrite', async tx => {
+    const store = tx.objectStore('log_entry');
+    const before = await store.get(id);
+    if (!before) return null;
+    const next: LogEntryRow = { ...before, ...patch, id, updated_at: new Date().toISOString() };
+    if (patch.start_time != null && patch.end_time != null) {
+      const d = parseHM(patch.end_time) - parseHM(patch.start_time);
+      next.minutes = d > 0 ? d : d + 1440;
+    }
+    await store.put(next);
+    await markReportsChanged(tx, before.date, next.date);
+    return { before, next };
+  });
+  if (!change) return null;
+  return () => transact(['log_entry','diff_report'], 'readwrite', async tx => {
+    const store = tx.objectStore('log_entry');
+    if (JSON.stringify(await store.get(id)) !== JSON.stringify(change.next)) return;
+    await store.put(change.before);
+    await markReportsChanged(tx, change.before.date, change.next.date);
+  });
 }
 
 export async function deleteLog(id: string): Promise<{ log: LogEntryRow; revert: () => Promise<void> } | null> {
@@ -439,7 +485,8 @@ export async function nameSlot(slotId: string, title: string): Promise<{ task: T
  * 历史格子、实录和拆分出来的事务仍保留各自的记录。
  */
 export async function purgeSlot(id: string): Promise<{ slot: PlanSlotRow; revert: () => Promise<void> } | null> {
-  const result = await transact(['plan_slot', 'outcome', 'task', 'diff_report'], 'readwrite', async tx => {
+  const result = await transact(['plan_slot', 'outcome', 'task', 'diff_report', 'setting'], 'readwrite', async tx => {
+    if (parseTimer((await tx.objectStore('setting').get(TIMER_KEY))?.value)?.slot_id === id) return null;
     const slots = tx.objectStore('plan_slot');
     const cur = await slots.get(id);
     if (!cur || (await tx.objectStore('diff_report').get(cur.date))?.confirmed_at) return null;
@@ -454,38 +501,55 @@ export async function purgeSlot(id: string): Promise<{ slot: PlanSlotRow; revert
     const before = task && (task.state === 'ready' || task.state === 'doing' || task.state === 'vague') ? task : undefined;
     if (before) await tasks.put({ ...before, state: 'someday', updated_at: new Date().toISOString() });
     await markReportsChanged(tx, cur.date);
-    return { cur, outcome, before };
+    await tx.objectStore('setting').put({key:trashKey(id),value:JSON.stringify({cur,outcome,before,expires:Date.now()+30*86400000})});
+    return cur;
   });
   if (!result) return null;
-  const { cur, outcome, before } = result;
-  return { slot: cur, revert: () => transact(['plan_slot', 'outcome', 'task', 'diff_report'], 'readwrite', async tx => {
-    if (!await tx.objectStore('plan_slot').get(id)) {
-      await tx.objectStore('plan_slot').put(cur);
-      if (outcome) await tx.objectStore('outcome').put(outcome);
-      if (before && (await tx.objectStore('task').get(before.id))?.state === 'someday') {
-        await tx.objectStore('task').put(before);
-      }
-      await markReportsChanged(tx, cur.date);
-    }
-  }) };
+  return { slot: result, revert: async () => {
+    try { await restoreRemoved(id); } catch { /* 结账或排期变化后不覆盖新记录。 */ }
+  } };
 }
 
-export async function editSlot(id: string, patch: Partial<PlanSlotRow>): Promise<() => Promise<void>> {  const cur = await get('plan_slot', id);
-  if (!cur) return async () => {};
-  const before = { ...cur };
-  await put('plan_slot', asSlot({ ...cur, ...patch, updated_at: new Date().toISOString() }));
-  return async () => { await put('plan_slot', asSlot(before)); };
+async function updateSlot(id: string, fields: (slot: PlanSlotRow, cut: number) => Partial<PlanSlotRow> | null) {
+  const stores = ['plan_slot', 'setting', 'diff_report'] as const;
+  const before = await transact([...stores], 'readwrite', async tx => {
+    const settings = tx.objectStore('setting');
+    if (parseTimer((await settings.get(TIMER_KEY))?.value)?.slot_id === id) return null;
+    const plans = tx.objectStore('plan_slot');
+    const current = await plans.get(id);
+    if (!current || current.shifted_to_date || (await tx.objectStore('diff_report').get(current.date))?.confirmed_at) return null;
+    const patch = fields(current, Number((await settings.get('day_cut_hour'))?.value ?? 4));
+    if (!patch) return null;
+    const stamp = new Date().toISOString();
+    const next = asSlot({ ...current, ...patch, updated_at: stamp, reminder_revision: stamp });
+    const same = await plans.index('uq').getKey(next.uq_key);
+    if (same && same !== id) return null;
+    await plans.put(next);
+    await markReportsChanged(tx, current.date);
+    return current;
+  });
+  if (!before) return null;
+  return () => transact([...stores], 'readwrite', async tx => {
+    if (parseTimer((await tx.objectStore('setting').get(TIMER_KEY))?.value)?.slot_id === id) return;
+    const plans = tx.objectStore('plan_slot');
+    const current = await plans.get(id);
+    if (!current || current.shifted_to_date || (await tx.objectStore('diff_report').get(before.date))?.confirmed_at) return;
+    const same = await plans.index('uq').getKey(before.uq_key);
+    if (same && same !== id) return;
+    await plans.put(before);
+    await markReportsChanged(tx, before.date);
+  });
 }
 
-/** ±15/+30 步进：手机上不靠拖拽调精确（design §7），出了当天窗口就拒 */
-export async function stepSlot(id: string, delta: number): Promise<(() => Promise<void>) | null> {
-  const cur = await get('plan_slot', id);
-  if (!cur?.start_time) return null;
-  const s = parseHM(cur.start_time) + delta;
-  const end = cur.end_time ? clockSpan(cur.start_time, cur.end_time).end : null;
-  const e = end == null ? null : end + delta;
-  if (s < 0 || s >= MINUTES_PER_DAY || (end != null && end <= MINUTES_PER_DAY && end + delta > MINUTES_PER_DAY)) return null;
-  return editSlot(id, { start_time: toHM(s), end_time: e == null ? null : toHM(e) });
+export async function editSlot(id: string, patch: Partial<PlanSlotRow>): Promise<() => Promise<void>> {
+  const undo = await updateSlot(id, () => patch);
+  if (!undo) throw new Error('正在计时或计划已变化，无法调整');
+  return undo;
+}
+
+/** 允许跨午夜，不能越过本账本的日切线。 */
+export function stepSlot(id: string, delta: number) {
+  return updateSlot(id, (slot, cut) => slot.start_time ? stepRange(slot.start_time, slot.end_time, delta, cut) : null);
 }
 
 /** 清单轨 → 给了时段就升格成时间轴块；反向的「降回清单」把时段擦掉而不是删条目 */
@@ -507,7 +571,8 @@ export const pinSlot = (id: string, start_min: number | null) =>
  */
 export async function shiftSlotToDate(slotId: string, toDate: string): Promise<{ copy: PlanSlotRow; revert: () => Promise<void> } | null> {
   if (!isValidDate(toDate)) return null;
-  const result = await transact(['plan_slot', 'task', 'diff_report'], 'readwrite', async tx => {
+  const result = await transact(['plan_slot', 'task', 'diff_report','setting'], 'readwrite', async tx => {
+    if (parseTimer((await tx.objectStore('setting').get(TIMER_KEY))?.value)?.slot_id === slotId) return null;
     const slots = tx.objectStore('plan_slot');
     const cur = await slots.get(slotId);
     if (!cur || cur.date >= toDate || cur.shifted_to_date || (await tx.objectStore('diff_report').get(toDate))?.confirmed_at) return null;
@@ -527,7 +592,8 @@ export async function shiftSlotToDate(slotId: string, toDate: string): Promise<{
   });
   if (!result) return null;
   const { copy, sourceDate, incremented } = result;
-  return { copy, revert: () => transact(['plan_slot', 'task', 'diff_report', 'outcome', 'log_entry'], 'readwrite', async tx => {
+  return { copy, revert: () => transact(['plan_slot', 'task', 'diff_report', 'outcome', 'log_entry', 'setting'], 'readwrite', async tx => {
+    if (parseTimer((await tx.objectStore('setting').get(TIMER_KEY))?.value)?.slot_id === copy.id) return;
     const slots = tx.objectStore('plan_slot');
     const source = await slots.get(slotId);
     const target = await slots.get(copy.id);
@@ -583,8 +649,9 @@ export async function startTimer(slotId: string): Promise<TimerState | null> {
     const settings = tx.objectStore('setting');
     if (parseTimer((await settings.get(TIMER_KEY))?.value)) return null;
     const slot = await tx.objectStore('plan_slot').get(slotId);
-    if (!slot) return null;
+    if (!slot || slot.shifted_to_date) return null;
     const task = slot.task_id ? await tx.objectStore('task').get(slot.task_id) : null;
+    if (task?.deadline_completed_on || task?.finished_book || task?.hold) return null;
     const instant = new Date();
     const cut = Number((await settings.get('day_cut_hour'))?.value ?? '4');
     const timer: TimerState = {
@@ -596,11 +663,55 @@ export async function startTimer(slotId: string): Promise<TimerState | null> {
   });
 }
 
+function parts(t:TimerState,now:number):[number,number][] {
+  const done = t.segments ?? [];
+  return t.paused ? done : [...done,[t.resumed ?? Date.parse(t.started_at),now]];
+}
+
+export function elapsedMinutes(t:TimerState,now=Date.now()) {
+  return Math.floor(parts(t,now).reduce((sum,[a,b]) => sum+Math.max(0,b-a),0)/60000);
+}
+
+export async function pauseTimer(timer:TimerState) {
+  const updated = await transact(['setting'],'readwrite',async tx=>{
+    const store = tx.objectStore('setting');
+    if ((await store.get(TIMER_KEY))?.value !== JSON.stringify(timer)) return null;
+    const now = Date.now();
+    const value = JSON.stringify(timer.paused ? {...timer,paused:false,resumed:now}
+      : {...timer,paused:true,segments:parts(timer,now)});
+    await store.put({key:TIMER_KEY,value});
+    return value;
+  });
+  if (!updated) return null;
+  return () => transact(['setting'],'readwrite',async tx=>{
+    const store = tx.objectStore('setting');
+    if ((await store.get(TIMER_KEY))?.value === updated) await store.put({key:TIMER_KEY,value:JSON.stringify(timer)});
+  });
+}
+
 export async function cancelTimer(timer: TimerState): Promise<void> {
   await transact(['setting'], 'readwrite', async tx => {
     const settings = tx.objectStore('setting');
     const current = parseTimer((await settings.get(TIMER_KEY))?.value);
-    if (current?.slot_id === timer.slot_id && current.started_at === timer.started_at) await settings.delete(TIMER_KEY);
+    if (JSON.stringify(current) === JSON.stringify(timer)) await settings.delete(TIMER_KEY);
+  });
+}
+
+export async function discardTimer(timer: TimerState) {
+  const canceled = await transact(['setting'], 'readwrite', async tx => {
+    const settings = tx.objectStore('setting');
+    const current = parseTimer((await settings.get(TIMER_KEY))?.value);
+    if (JSON.stringify(current) !== JSON.stringify(timer)) return false;
+    await settings.delete(TIMER_KEY);
+    return true;
+  });
+  if (!canceled) return null;
+  return () => transact(['setting','plan_slot','task'], 'readwrite', async tx => {
+    const settings = tx.objectStore('setting');
+    const slot = await tx.objectStore('plan_slot').get(timer.slot_id);
+    if (!slot || slot.shifted_to_date || await settings.get(TIMER_KEY)) return;
+    if (slot.task_id && (await tx.objectStore('task').get(slot.task_id))?.deadline_completed_on) return;
+    await settings.put({key:TIMER_KEY,value:JSON.stringify(timer)});
   });
 }
 
@@ -611,16 +722,23 @@ export async function stopTimer(): Promise<{ log: LogEntryRow; minutes: number; 
     const st = parseTimer((await settings.get(TIMER_KEY))?.value);
     if (!st) return null;
     const cut = Number((await settings.get('day_cut_hour'))?.value ?? '4');
-    const started = new Date(st.started_at);
-    const minutes = Math.max(1, Math.round((Date.now() - started.getTime()) / 60000));
-    const date = timerDay(st, cut);
+    const intervals = parts(st,Date.now());
     const makeRow = (day: string, start: number, length: number) => quickLogRow({
       date: day, text: st.title, start_min: start, end_min: start + length, minutes: length, task_id: st.task_id,
     });
     const logs: LogEntryRow[] = [];
-    if (minutes < MINUTES_PER_DAY) {
-      logs.push(makeRow(date, nowMinutes(started), minutes));
-    } else {
+    // 累计后再取整，防止反复暂停时每段多算一分钟。
+    let total = 0, recorded = 0;
+    for (const [index,[a,b]] of intervals.entries()) {
+      total += Math.max(0,b-a);
+      const minutes = Math.max(index === intervals.length-1 ? 1 : 0,Math.round(total/60000)) - recorded;
+      if (!minutes) continue;
+      recorded += minutes;
+      const started = new Date(a);
+      if (minutes < MINUTES_PER_DAY) {
+        logs.push(makeRow(index ? dayKeyFor(started,cut) : timerDay(st,cut), nowMinutes(started), minutes));
+        continue;
+      }
       let at = started;
       let left = minutes;
       while (left > 0) {
@@ -633,7 +751,11 @@ export async function stopTimer(): Promise<{ log: LogEntryRow; minutes: number; 
         left -= size;
       }
     }
-    for (const log of logs) await tx.objectStore('log_entry').add(log);
+    if (!logs.length) return null;
+    for (const log of logs) {
+      log.source = 'timer';
+      await tx.objectStore('log_entry').add(log);
+    }
     await markReportsChanged(tx, ...logs.map(log => log.date));
     await settings.delete(TIMER_KEY);
     return logs;

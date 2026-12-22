@@ -43,21 +43,34 @@ export const nativeNotify = async (title: string, body: string, tag: string): Pr
   await (await loadNotifications()).schedule({ notifications: [{ id: idOf(tag), title, body }] });
 };
 
-/** 写进应用目录再拉起系统分享面板：用户能存文件，也能直接选「添加到日历」把 .ics 交给日历应用 */
-/**
- * 写进应用目录再拉起系统分享面板：用户能存文件，也能直接选「添加到日历」把 .ics 交给日历应用。
- * encoding 这里玩不起：插件的 Encoding 枚举没有 BASE64，而 README 写明「不传 encoding 就按 base64 落盘」，
- * 所以文本要显式给 UTF8，PNG 反而必须什么都不传。
- */
-export const nativeSave = async (filename: string, data: string, encoding: 'utf8' | 'base64'): Promise<void> => {
+export function syncSystemBars() {
+  if (!isAndroid()) return;
+  const root = document.documentElement;
+  const paint = () => {
+    void import('./android').then(({ android }) => android.theme({ dark: root.dataset.theme === 'dark' })).catch(console.error);
+  };
+  const observer = new MutationObserver(paint);
+  observer.observe(root, { attributes: true, attributeFilter: ['data-theme'] });
+  window.addEventListener('focus', paint);
+  paint();
+  return () => { observer.disconnect(); window.removeEventListener('focus', paint); };
+}
+
+export const nativeSave = async (filename: string, data: string, encoding: 'utf8' | 'base64',
+  mime: string, destination: 'downloads' | 'picker' | 'share'): Promise<import('./android').SaveResult> => {
+  if (destination !== 'share') {
+    const { android } = await import('./android');
+    return android.save({ filename, data, binary: encoding === 'base64', mime: mime.split(';')[0], downloads: destination === 'downloads' });
+  }
   const { Filesystem, Directory, Encoding } = await import('@capacitor/filesystem');
   const { Share } = await import('@capacitor/share');
   const res = await Filesystem.writeFile({
-    path: 'DayDiff/' + filename,
+    path: 'DayDiff/' + Date.now() + '-' + filename,
     data,
-    directory: Directory.Documents,
+    directory: Directory.Cache,
     recursive: true,
     ...(encoding === 'utf8' ? { encoding: Encoding.UTF8 } : {}),
   });
   await Share.share({ title: filename, url: res.uri, dialogTitle: 'DayDiff 导出' });
+  return {};
 };

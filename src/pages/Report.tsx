@@ -1,6 +1,6 @@
-import { useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useMemo, useRef, useState } from 'react';
 import { BarChart3, BellOff, CalendarDays, ChevronLeft, ChevronRight, Clock, Lightbulb, RefreshCw, Search, Sparkles } from 'lucide-react';
-import { addDays, addMonths, bucketStartFor, diffDays, formatDuration } from '../core/date';
+import { addDays, addMonths, bucketStartFor, diffDays, formatDuration, localISODate } from '../core/date';
 import { fp, normalize } from '../core/normalize';
 import { bucketCounts, planActualByCount } from '../core/charts';
 import { MIN_DAYS } from '../core/detect';
@@ -14,6 +14,8 @@ import { suggestReportReview } from '../db/llm';
 import { chartWindow, collectPeriod, comparePeriods, periodColumns, reportYears, silenceWeekInsights, silenceWorried, weekRangeLabel, windowItems } from '../db/report';
 import { DONE_RESULTS, loadReportActivity, type ActivityPattern, type ActivityRow, type RoutinePeriod } from '../db/reportActivity';
 import { applySmartGroups, loadReportFocus, makeGoals, riskReason, risksByGoal, smartReportInput, type ReportRisk } from '../db/reportFocus';
+import { discover, weekScenes } from '../db/reportMoments';
+import { WeeklyStory } from '../ui/WeeklyStory';
 import { useActions } from '../ui/actions';
 import { LoadError, Section, Skeleton } from '../ui/bits';
 import { HourHeat, PlanActualChart, ScoreRing } from '../ui/Charts';
@@ -27,6 +29,8 @@ import { replaceRouteQuery, routeDate, routeQuery, useHash } from '../ui/route';
 import { cardLines, exportCard } from '../ui/shareCard';
 import { Sheet } from '../ui/sheet';
 import { toast } from '../ui/toast';
+
+const ReportConstraints = lazy(() => import('../ui/Constraints').then(m => ({ default: m.ReportConstraints })));
 
 const SCOPE_LABEL: Record<Scope, string> = { day: '日', week: '周', month: '月', year: '年' };
 const UNITS: Record<Scope, string> = { day: '天', week: '周', month: '月', year: '年' };
@@ -142,7 +146,7 @@ export function ReportPage() {
     const [activity, focus] = await Promise.all([
       loadReportActivity(rows, start, to, wd.settled_dates, book), loadReportFocus(start, end, book, rows),
     ]);
-    const reviews = wd.changed_dates.length ? [] : activity.reviews;
+    const reviews = wd.changed_dates.length || wd.settled_days < MIN_DAYS[scope] ? [] : activity.reviews;
     const goals = makeGoals(activity.groups, activity.groupNames, activity.separateTitles, focus.taskMap, focus.plans);
     const input = smartReportInput(goals, focus.risks, reviews);
     const evidenceKey = JSON.stringify([periodKey, fp(rows), fp([...activity.groupNames]), fp([...activity.separateTitles]),
@@ -161,6 +165,11 @@ export function ReportPage() {
     data?.input, data?.evidenceKey ?? '',
   );
   const goals = useMemo(() => data ? applySmartGroups(data.goals, data.input, smart) : [], [data, smart]);
+  const discovery = useMemo(() => !data || scope === 'day' ? null : discover(data.rows, goals, data.focus.plans, {
+    settled: data.wd.settled_days, minimum: MIN_DAYS[scope], changed: !!data.wd.changed_dates.length, trust: data.wd.stat.record_trust,
+  }), [data, goals, scope]);
+  const scenes = useMemo(() => data && scope === 'week' && !data.wd.changed_dates.length
+    ? weekScenes(goals, data.activity.achievements, data.wd.settled_dates) : [], [data, goals, scope]);
   const reviewKey = panel?.kind === 'review' && data?.reviews.length ? JSON.stringify([periodKey, data.reviews.map(item => item.text)]) : '';
   const { reply: review, ask } = useModelSuggestion<number>(reviewKey);
 
@@ -195,6 +204,9 @@ export function ReportPage() {
   const suggestedGoal = progressed.find(goal => goal.id === smartKey || goal.rows.some(row => highlightedRows.has(row)));
   const goal = progressed[0]?.mustDone || progressed[0]?.recovered ? progressed[0] : suggestedGoal ?? progressed[0];
   const risks = focus.risks;
+  const wall = localISODate();
+  const follow = start<=book && end>=book ? [...focus.taskMap.values()].filter(t=>t.hold && !t.deadline_completed_on &&
+    (t.hold.follow && t.hold.follow<=wall || t.due_date && t.due_date<=addDays(wall,3))) : [];
   const topRisk = risks[0];
   const sharedBlocker = smart?.blocker?.ids.includes(1) ? smart.blocker.label : '';
   const preferred = reviews[(smart?.review ?? 1) - 1];
@@ -245,7 +257,7 @@ export function ReportPage() {
       <PeriodPicker scope={scope} ref={ref} end={end} picked={picked.value} book={book} years={data.years} monday={monday ?? true} change={change} />
     </header>
     {picked.invalid && <p className="meta" role="status">链接里的日期不可用，已打开当前期间。</p>}
-    <ReportOverview book={book} bookSettled={focus.bookSettled} settled={settledDays} days={days}
+    <ReportOverview coverage={activity.coverage} achievement={activity.achievements[0]?.title} book={book} bookSettled={focus.bookSettled} settled={settledDays} days={days}
       goal={goal} unknownCount={changed ? 0 : unknown.length}
       risks={risks} next={next} nextDate={nextDate} nextWeek={nextWeek} needsUpdate={changed > 0}
       onProgress={() => { if (goal) rowsPanel(goal.title + ' · 做成的事', goal.rows.filter(row => DONE_RESULTS.includes(row.bucket))); }}
@@ -260,10 +272,32 @@ export function ReportPage() {
       </button>
     </div>}
 
+    {scope !== 'day' && settledDays < MIN_DAYS[scope] && <p className="meta">已结账天数较少，暂不比较趋势。空白日不算没做。</p>}
+    {discovery && <button type="button" className="report-discovery" onClick={() => rowsPanel('发现的依据', discovery.rows, discovery.text)}>
+      <Lightbulb size={18} aria-hidden="true" />
+      <span><strong>一个小发现</strong><span className="task-title">{discovery.text}</span></span>
+      <ChevronRight size={16} aria-hidden="true" />
+    </button>}
+    {activity.achievements.length > 0 && <details className="card report-subsection">
+      <summary>目标与补记成果 · {activity.achievements.length} 件</summary>
+      <ul className="list">{activity.achievements.map(row => <li key={row.id} className="col">
+        <strong className="task-title">{row.title}</strong><span className="meta">{row.date} · {row.label}</span>
+      </li>)}</ul>
+      <p className="meta">按完成日期归档，关联排期不会重复计分。</p>
+    </details>}
+    {!!follow.length && <a className="card row spread" href={follow.length===1 ? '#/tasks?id='+encodeURIComponent(follow[0].id) : '#/tasks?filter='+encodeURIComponent('待跟进')}>
+      <strong>待跟进或临近截止 · {follow.length} 件</strong><span className="meta">查看事务 ›</span></a>}
+    {activity.progress.length > 0 && <details className="card report-subsection">
+      <summary>本期进展 · {activity.progress.length} 件</summary>
+      <p className="meta">单独记录，不增加计划完成件数。</p>
+      {activity.progress.map(row=><a className="row spread task-title" key={row.id} href={'#/tasks?id='+encodeURIComponent(row.id)}>
+        {row.title}<span className="meta">{row.count} 次 {row.amount ? '· +'+row.amount+' '+row.unit : ''} ›</span></a>)}
+    </details>}
+    <Suspense fallback={null}><ReportConstraints key={periodKey} from={start} to={to} /></Suspense>
     <details className="card report-details" key={periodKey} open={detailsOpen} onToggle={event => {
       if (event.target === event.currentTarget) setDetailPeriod(event.currentTarget.open ? periodKey : null);
     }}>
-    <summary>查看明细{goals.length > 0 && ' · ' + goals.length + ' 个目标'}</summary>
+    <summary className="disclosure-heading">查看明细{goals.length > 0 && ' · ' + goals.length + ' 个目标'}<ChevronRight size={18} aria-hidden="true" /></summary>
     {detailsOpen && <>
     <Section title="本期目标">
       <ReportGoalIndex key={periodKey} categories={activity.groups} goals={goals} goalRisks={goalRisks} onRows={rowsPanel} />
@@ -286,7 +320,7 @@ export function ReportPage() {
     </div>}
     <section className="hero card report-hero" aria-label="本期概览">
       <div className="hero__txt">
-        <p className="meta num">已结账 {settledDays}/{days} 天{end > book && ' · 截至当前账本日'}</p>
+        <p className="meta num">已结账 {settledDays}/{days} 天 · 未记录日不计分{end > book && ' · 截至当前账本日'}</p>
         <h2 className="report-score">{stat.item_planned_cnt ? <><span className="report-score__label">做成</span> <strong className="num">{stat.item_done_cnt}/{stat.item_planned_cnt}</strong> <span className="report-score__label">件</span></> : '本期没有已结账的计划'}</h2>
         {stat.item_rate == null && <p className="hero__sub">{why}</p>}
         {!!settledDays && <p className="hero__sub num">计划 {formatDuration(stat.planned_min)} · 实录 {formatDuration(wd.actual_min)}</p>}
@@ -375,7 +409,7 @@ export function ReportPage() {
     {scope !== 'year' && chart?.cells.some(cell => cell.min > 0) && <Section title="时段分布" icon={Clock}>
       <HourHeat cells={chart.cells} />
     </Section>}
-    {!!insights?.length && <details className="card report-subsection">
+    {settledDays >= MIN_DAYS[scope] && !!insights?.length && <details className="card report-subsection">
       <summary>更多发现 · {insights.length} 条</summary>
       {scope === 'week' && <button className="btn btn--sm btn--quiet" onClick={async () => {
         const state = await runAction(() => silenceWorried(ref)); toast('已调整提醒，到 ' + state.until + ' 再看');
@@ -405,6 +439,8 @@ export function ReportPage() {
     </>}
     </details>
 
+    {scope === 'week' && <WeeklyStory key={'story:' + periodKey} available={modelAvailable} scenes={scenes} changed={!!changed} evidence={data.evidenceKey} />}
+
     <Sheet open={!!panel} onClose={close} title={panelTitle}>
       {editing ? <ReportGroupEditor key={editing} title={editing} names={activity.groupNames} titles={activity.titles}
         modelAvailable={modelAvailable} separate={activity.separateTitles.has(normalize(editing))} back={() => setEditing(null)} /> : <>
@@ -415,7 +451,7 @@ export function ReportPage() {
         {panel?.kind === 'days' && chart && <>
           <ul className="list">{chart.days.filter(day => day.date >= panel.from && day.date <= panel.to).map(day => <li key={day.date} className="report-entry">
             <strong className="num">{day.date}</strong>
-            <span className="meta">{day.settled ? '排了 ' + day.plan + ' 件 · 做成 ' + day.done + ' 件 · 待确认 ' + day.unknown + ' 件' : '这天还没结账'}</span>
+            <span className="meta">{day.settled ? '排了 ' + day.plan + ' 件 · 做成 ' + day.done + ' 件 · 待确认 ' + day.unknown + ' 件' : activity.coverage.states.get(day.date) ?? '未记录'}</span>
             <a href={ledgerLink(day.date)}>查看这天的对账</a>
           </li>)}</ul>
           {panel.from === panel.to && <ReportRecords rows={rows.filter(row => row.date === panel.from)} group={setEditing} />}

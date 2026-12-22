@@ -7,7 +7,7 @@ import { STORES, STORE_NAMES } from './stores';
 import type * as T from '../types';
 
 export const DB_NAME = 'daydiff';
-export const DB_VERSION = 2;
+export const DB_VERSION = 3;
 
 /** plan_slot 在 SQLite 里靠 IFNULL 兜复合唯一索引（PRD §3.3），IDB 只能把它物化成一个字段 */
 export interface SlotRow extends T.PlanSlotRow { uq_key: string }
@@ -17,6 +17,8 @@ export interface Rows {
   routine: T.RoutineRow;
   preset: T.PresetRow;
   task: T.TaskRow;
+  long_constraint: T.LongConstraintRow;
+  constraint_event: T.ConstraintEventRow;
   plan_slot: SlotRow;
   log_entry: T.LogEntryRow;
   outcome: T.OutcomeRow;
@@ -66,10 +68,6 @@ export function getDb(): Promise<IDBPDatabase<DayDiffDB>> {
   if (!dbp) {
     dbp = openDB<DayDiffDB>(DB_NAME, DB_VERSION, {
       upgrade(db, oldV, _newV, tx) {
-        if (oldV === 1) {
-          void restoreShiftLinks(tx).catch(() => tx.abort());
-          return;
-        }
         for (const key of STORE_NAMES) {
           const name = key as StoreName;
           if (db.objectStoreNames.contains(name)) continue;
@@ -79,6 +77,7 @@ export function getDb(): Promise<IDBPDatabase<DayDiffDB>> {
             store.createIndex(idx, kp as string | string[], { unique: !!unique });
           }
         }
+        if (oldV === 1) void restoreShiftLinks(tx).catch(() => tx.abort());
       },
     });
   }

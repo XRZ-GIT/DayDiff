@@ -10,6 +10,7 @@ import type {
 } from '../types';
 import type { AspectWindow, DetectInput, DetectOutput, InsightCandidate, TaskWindow, WindowStat } from '../core/detect';
 import { MIN_DAYS, detectAll } from '../core/detect';
+import { returnState } from './returnState';
 import { completionRate } from '../core/reconcile';
 import { addDays, rangeDates, weekStart } from '../core/date';
 import { fp } from '../core/normalize';
@@ -433,6 +434,7 @@ const askFrom = (it: DiffItem, task: TaskRow | undefined, date: string): AskRow 
 
 /** 日终追问：当天 unknown，按「计划时长 × 是否过 due」排序，最多 3 条 */
 export async function dayAsks(date: string): Promise<AskRow[]> {
+  if (date <= ((await returnState())?.through ?? '')) return [];
   const [res, tasks] = await Promise.all([previewDay(date), all('task')]);
   const byId = new Map(tasks.map(t => [t.id, t]));
   return res.items
@@ -447,7 +449,8 @@ export async function dayAsks(date: string): Promise<AskRow[]> {
  * 记忆已经冷却，只问有价值的，上限 2 条。
  */
 export async function rescueAsks(today: string): Promise<AskRow[]> {
-  const from = addDays(today, -8), to = addDays(today, -1);
+  const through = (await returnState())?.through;
+  const from = through && through >= addDays(today, -8) ? addDays(through, 1) : addDays(today, -8), to = addDays(today, -1);
   const [tasks, logs, slots] = await Promise.all([all('task'), all('log_entry'), all('plan_slot')]);
   const byId = new Map(tasks.map(t => [t.id, t]));
   const entityLater = new Set<string>();

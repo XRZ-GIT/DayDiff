@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { lazy, Suspense, useEffect, useState } from 'react';
 import { BookOpen, BriefcaseBusiness, CalendarDays, Clock, Dumbbell, EllipsisVertical, FileDown, Footprints, GraduationCap, Layers, Plus, Users } from 'lucide-react';
 import type { RoutineContext, RoutineInstance, RoutineRow } from '../types';
 import { all, put, settingGet } from '../db/db';
@@ -20,7 +20,19 @@ const ROUTINE_ICONS = {
   commute: Footprints, family: Users, work: BriefcaseBusiness, other: CalendarDays,
 };
 
+const ConstraintsPage = lazy(() => import('../ui/Constraints').then(m => ({ default: m.ConstraintsPage })));
+
 export function RoutinesPage() {
+  const hash = useHash();
+  if (routeQuery(hash).get('constraints') === '1') {
+    return <Suspense fallback={<div className="page"><h1 className="page-title">长期约束</h1><Skeleton rows={2} /></div>}>
+      <ConstraintsPage />
+    </Suspense>;
+  }
+  return <RoutineSchedule />;
+}
+
+function RoutineSchedule() {
   const [editing, setEditing] = useState<RoutineRow | 'new' | null>(null);
   const [importing, setImporting] = useState(false);
   const [picking, setPicking] = useState(false);
@@ -94,7 +106,7 @@ export function RoutinesPage() {
   return (
     <div className="page routines-page">
       <header className="page__head routines-heading">
-        <div><h1 className="page-title">日常</h1><p className="meta">管理固定日程和导入的单次安排。</p></div>
+        <div><a className="meta" href="#/tasks">‹ 全部事务</a><h1 className="page-title">日常</h1><p className="meta">管理固定日程和导入的单次安排。</p></div>
         <div className="row gap8">
           <details className="routine-menu">
             <summary className="btn">更多</summary>
@@ -117,6 +129,14 @@ export function RoutinesPage() {
           <button className="btn btn--primary" type="button" onClick={() => setEditing('new')}><Plus size={16} aria-hidden="true" />新增日常</button>
         </div>
       </header>
+
+      <a className="card row gap8" href="#/routine?constraints=1">
+        <div className="col gap0 grow">
+          <strong className="card-title">长期约束</strong>
+          <span className="meta">记录想减少或停止的行为发生了几次</span>
+        </div>
+        <span className="meta">管理</span>
+      </a>
 
       {active.length ? (
         <Section title="进行中的日常">

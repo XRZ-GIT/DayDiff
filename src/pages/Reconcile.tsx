@@ -4,9 +4,10 @@
  * 所以「判完就看到数变」不需要刷新。
  */
 import { useEffect, useState } from 'react';
-import { Calculator, Check, CircleAlert, ClipboardCheck, ShieldQuestion, Undo2, Zap } from 'lucide-react';
+import { CalendarDays, Calculator, Check, ChevronDown, CircleAlert, ClipboardCheck, ShieldQuestion, Undo2, Zap } from 'lucide-react';
 import { auditAccounts, confirmDay, loadDay, pendingRulings, readDayReport, previewDay, SettlementBlocked, stalledBoard } from '../db/diff';
 import type { ReconcileResult } from '../core/reconcile';
+import { closingLine } from '../core/moments';
 import { bucketSegments } from '../core/charts';
 import { BucketBar } from '../ui/Charts';
 import { bucketClass, bucketLabel } from '../ui/TimeAxis';
@@ -46,7 +47,7 @@ export function ReconcilePage() {
       readDayReport(date), auditAccounts(date), stalledBoard(addDays(date, -27), date),
     ]);
     const res: ReconcileResult = await previewDay(date, { bundle });
-    return { res, report, audit, stalled, cut: Number(cut ?? '4'), slots: bundle.slots, deferred };
+    return { res, report, audit, stalled, archived: bundle.archived, cut: Number(cut ?? '4'), slots: bundle.slots, deferred };
   }, [date], null);
 
   if (error) return <div className="page"><LoadError retry={invalidate} /></div>;
@@ -65,6 +66,7 @@ export function ReconcilePage() {
   const bare = !res.items.length && !res.unplanned.length;
   const lowTrust = m.record_trust != null && m.record_trust < TRUST_GATE;
   const changed = !!report?.needs_recompute;
+  const summary = closingLine(res.items);
   const showDock = reviewAllowed && !bare && (!settled || changed);
 
   async function saveDay() {
@@ -73,9 +75,11 @@ export function ReconcilePage() {
     try {
       const { result, accountsBroken, rollover } = await runAction(() => confirmDay(date, book, new Date()));
       const score = result.metrics.score;
+      const first = !settled && !accountsBroken;
+      const saved = settled ? '已重算' : '已结账';
       settlementToast(accountsBroken ? '账已保存，请查看合计校验'
-        : score == null ? (settled ? '已重算' : '已结账') + '，完成度暂不显示'
-          : (settled ? '已重算' : '已结账') + ' · 完成度 ' + score + '%', rollover);
+        : score == null ? saved + '，完成度暂不显示'
+          : saved + ' · 完成度 ' + score + '%', rollover, first ? 'close' : undefined);
     } catch (error) {
       toast(error instanceof SettlementBlocked ? error.message : '这次没保存成功，请再试一次');
     } finally {
@@ -88,11 +92,17 @@ export function ReconcilePage() {
       <header className="page__head reconcile-heading">
         <div>
           <h1 className="page-title">对账</h1>
-          <p className="meta">{changed ? '有新改动，待更新报告' : settled ? '已结账' : reviewAllowed ? '核对待确认的计划' : '今天 18:00 后可以结账'}</p>
+          <p className="meta">{changed ? '有新改动，待更新报告' : settled ? '已结账' : bare && date < book ? '未记录，无需补账' : data.archived ? '已归档 · 未确认，可按需补记' : reviewAllowed ? pending.length ? '核对待确认的计划' : '查看这天的记录' : '今天 18:00 后可以结账'}</p>
         </div>
-        <input className="input num" type="date" aria-label="对账日期" value={date} max={book} onChange={e => {
-          if (e.target.value) replaceRouteQuery('#/reconcile', new URLSearchParams({ d: e.target.value }));
-        }} />
+        <div className="reconcile-date">
+          <CalendarDays size={18} aria-hidden="true" />
+          <span className="num" aria-hidden="true">{date.replaceAll('-', '/')}</span>
+          <input type="date" aria-label="对账日期" value={date} max={book} onClick={event => {
+            try { event.currentTarget.showPicker?.(); } catch { /* 使用浏览器原生控件。 */ }
+          }} onChange={event => {
+            if (event.target.value) replaceRouteQuery('#/reconcile', new URLSearchParams({ d: event.target.value }));
+          }} />
+        </div>
       </header>
 
       {picked.invalid && <p className="meta" role="status">链接里的日期不可用，已打开当前账本。</p>}
@@ -119,6 +129,7 @@ export function ReconcilePage() {
       ) : (
         <>
           {reviewAllowed && <Section title={pending.length ? '还有 ' + pending.length + ' 件待确认' : settled ? '计划已核对' : '可以结账'} icon={ShieldQuestion}>
+            {summary && <p className="meta">全部计划 · {summary}</p>}
             {pending.length ? (
               <>
                 <ul className="judge-list">
@@ -128,11 +139,12 @@ export function ReconcilePage() {
                   <button className="btn btn--sm btn--quiet" onClick={() => setShowAllFor(date)}>展开其余 {pending.length - asked.length} 件</button>
                 )}
               </>
-            ) : <p className="meta">{future.size ? '时段结束后的事项会在这里等你确认。' : '每条计划都有实录或判定。'}</p>}
+            ) : future.size ? <p className="meta">时段结束后的事项会在这里等你确认。</p>
+              : !summary && <p className="meta">这天的记录已核对。</p>}
           </Section>}
 
           {res.items.length > 0 && <details key={date} open={itemFromLink && res.items.some(item => item.plan_slot_id === itemFromLink) ? true : undefined} className="card reconcile-details">
-            <summary>查看全部事项 · {res.items.length} 件</summary>
+            <summary className="disclosure-heading">查看全部事项 · {res.items.length} 件<ChevronDown size={18} aria-hidden="true" /></summary>
             <ul className="list">
               {res.items.map(item => {
                 const id = item.plan_slot_id ?? '';
@@ -140,10 +152,11 @@ export function ReconcilePage() {
                 const editing = canJudge && id === editingId;
                 const status = bucketLabel(item.bucket) + (item.shifted_to ? (item.bucket === 'shifted' ? '到 ' : ' · 顺延到 ') + item.shifted_to : '');
                 return <li key={id || item.title}>
-                  {canJudge ? <button type="button" className="reconcile-entry" aria-label={'核对 ' + item.title}
+                  {canJudge ? <button type="button" className="reconcile-entry reconcile-entry--result" aria-label={'核对 ' + item.title}
                     aria-expanded={editing} onClick={() => setEditingId(editing ? null : id)}>
                     <span className="task-title">{item.title}</span>
-                    <span className="meta">{status} · {editing ? '收起' : '核对'}</span>
+                    <span className={'chip chip-sm ' + bucketClass(item.bucket)}>{status}</span>
+                    <span className="meta">{editing ? '收起' : item.bucket === 'unknown' ? '核对' : '重选'}</span>
                   </button> : <div className="reconcile-entry"><span className="task-title">{item.title}</span><span className="meta">{status}</span></div>}
                   {editing && <JudgeCard item={item} date={date} settled={settled} />}
                 </li>;
@@ -152,7 +165,7 @@ export function ReconcilePage() {
           </details>}
 
           <Section title="这天的合计" icon={ClipboardCheck} right={<span className="meta num">计划 {formatDuration(m.planned_min)} · 实录 {formatDuration(m.actual_min)}</span>}>
-            {m.item_planned_cnt > 0 && <p className="meta">做成 {m.item_done_cnt}/{m.item_planned_cnt} 件{m.score == null ? '' : ' · 完成度 ' + m.score + '%'}</p>}
+            {m.item_planned_cnt > 0 && <p className="meta">计分计划做成 {m.item_done_cnt}/{m.item_planned_cnt} 件{m.score == null ? '' : ' · 完成度 ' + m.score + '%'}</p>}
             <details className="card reconcile-details">
               <summary>查看完成、顺延和计划外明细</summary>
               <BucketBar segs={bucketSegments(m.minutes_by_bucket)} />
@@ -221,10 +234,10 @@ export function ReconcilePage() {
         </details>
       )}
       {showDock && <div className="action-dock reconcile-dock">
-        <span className="meta" role="status">{blocked || (pending.length ? pending.length + ' 件待确认' : changed ? '改动已保存' : '可以结账')}</span>
-        <button className="btn btn--primary" type="button" disabled={saving || !!blocked} onClick={() => void saveDay()}>
+        <span className="meta" role="status">{blocked || (pending.length ? pending.length + ' 件待确认' : changed ? '改动已保存' : date === book ? '今天辛苦了' : '这天可以结账了')}</span>
+        <button className="btn btn--primary" type="button" aria-label={settled || saving ? undefined : '合上账本，结账'} disabled={saving || !!blocked} onClick={() => void saveDay()}>
           {settled ? <Undo2 size={14} aria-hidden="true" /> : <Check size={14} aria-hidden="true" />}
-          {saving ? '正在保存…' : changed ? '更新报告' : '结账'}
+          {saving ? '正在保存…' : changed ? '更新报告' : '合上账本'}
         </button>
       </div>}
     </div>

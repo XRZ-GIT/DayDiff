@@ -70,18 +70,18 @@ const readPart = (meridiem: string | undefined, value: string, tail: string): nu
   return clamp(hour * 60 + minute + tailMin(tail), 0, 1440);
 };
 
-const part = (m: RegExpMatchArray, off: number): number | null =>
-  readPart(m[off] ?? undefined, m[off + 1] ?? '', m[off + 3] ?? '');
+const part = (m: RegExpMatchArray, off: number, fallback?: string): number | null =>
+  readPart(m[off] ?? fallback, m[off + 1] ?? '', m[off + 3] ?? '');
 
 const RANGE_RE = new RegExp(CLOCK + '\\s*(?:到|至|-|~|—|－)\\s*' + CLOCK, 'g');
 const SOLO_RE = new RegExp(CLOCK, 'g');
-const DUR_RE = new RegExp('(刚才|刚刚)?\\s*(?:(\\d{1,2}|[一二两三四五六])\\s*(?:小时|h)(?:\\s*(\\d{1,2}))?\\s*分钟?|(\\d{1,3})\\s*(?:分钟|min|m)(?![a-zA-Z]))', 'i');
+const DUR_RE = new RegExp('(刚才|刚刚)?\\s*(?:(\\d{1,2}|[一二两三四五六])\\s*(?:小时|h)(?:\\s*(\\d{1,2})\\s*分钟?)?|(\\d{1,3})\\s*(?:分钟|min|m)(?![a-zA-Z]))', 'i');
 
 /** 句子里单独写着的钟点（带前缀或冒号才算，光一个数字不当时间） */
-function firstClock(text: string): { min: number; raw: string } | null {
+function firstClock(text: string, fallback?: string): { min: number; raw: string } | null {
   for (const m of text.matchAll(SOLO_RE)) {
     if (!MARKED.test(m[0])) continue;
-    const a = part(m, 1);
+    const a = part(m, 1, fallback);
     if (a != null) return { min: a, raw: m[0] };
   }
   return null;
@@ -222,6 +222,7 @@ export function parseQuick(input: string, nowMinutes?: number, ref: string = tod
   const body = due ? src.replace(due.raw, ' ') : src;
   const day = readDayWord(body, ref);
   const rest = cleanText(body, day.raw);
+  const inherited = day.window ?? undefined;
   // 「今晚」的时段藏在日期词里，「明天下午」的时段单独写：两种都要算，日期词优先
   const win: QuickWindow | null = day.window
     ? { label: day.window, from: WINDOW_RANGE[day.window][0] * 60, to: WINDOW_RANGE[day.window][1] * 60 }
@@ -238,9 +239,9 @@ export function parseQuick(input: string, nowMinutes?: number, ref: string = tod
   for (const m of rest.matchAll(RANGE_RE)) {
     const raw = m[0];
     if (!MARKED.test(raw)) continue;                     // 「3-4章」这种不是时段
-    const a = part(m, 1);
+    const a = part(m, 1, inherited);
     // 前缀只写一次（「下午2-4点」）：后半没写前缀时继承前半，否则「下午2-4点」会读成 2:00-4:00
-    const b = readPart(m[5] ?? m[1], m[6] ?? '', m[8] ?? '');
+    const b = readPart(m[5] ?? m[1] ?? inherited, m[6] ?? '', m[8] ?? '');
     if (a == null || b == null) continue;
     // 结束只写了「12点」这种小数字时，先想同一天/次日的合理解释：取第一个晚于开始的候选
     // （「下午11点到12点」=23:00–24:00，「22:00-01:00」跨日，PRD §4.4 边界）
@@ -255,7 +256,7 @@ export function parseQuick(input: string, nowMinutes?: number, ref: string = tod
     const plain = dur[4] != null ? Number(dur[4]) : 0;
     const minutes = clamp(hours * 60 + extra + plain, 1, 1440);
     // 「晚上7点 复习概率论 60分钟」：钟点与时长分开写，落点照样读得出来，别退化成只有时长
-    const at = firstClock(rest.replace(dur[0], ' '));
+    const at = firstClock(rest.replace(dur[0], ' '), inherited);
     if (at) {
       return base('duration', {
         minutes, start_min: at.min, end_min: at.min + minutes,
@@ -272,7 +273,7 @@ export function parseQuick(input: string, nowMinutes?: number, ref: string = tod
   }
 
   // 只给一个钟点：当作开始时间，缺的时长交给 UI 追问，不许兜 30/60 分钟
-  const solo = firstClock(rest);
+  const solo = firstClock(rest, inherited);
   if (solo) {
     return base('range', {
       start_min: solo.min, end_min: null, text: cleanText(rest, solo.raw), raw_time: solo.raw.trim(),
@@ -353,10 +354,16 @@ export function parseLines(text: string): string[] {
   return (text ?? '').split(/\r?\n/).map(s => s.trim()).filter(Boolean);
 }
 
-export function planTarget(raw: string, ref: string, deadlineRef = ref): PlanTarget | null {
+export function planTarget(raw: string, ref: string, deadlineRef = ref, cut = 0, now?: number): PlanTarget | null {
   const text = (raw ?? '').trim();
   if (!text) return null;
-  const p = parseQuick(text, undefined, ref, deadlineRef);
+  if (now != null) {
+    const relative = relativePlan(text, deadlineRef, now, cut);
+    if (relative) return { title: relative.title, date: relative.date, start_time: toHM(relative.start),
+      end_time: relative.minutes ? toHM(relative.start + relative.minutes) : null,
+      minutes: relative.minutes, due_hint: null, due_date: relative.due };
+  }
+  const p = parseQuick(text, undefined, deadlineRef, deadlineRef);
   if (p.mode === 'none') return null;
   // window 是「下午开会」这种没钟点的说法：一个点都别落，只把时段名字带过去当提示
   const start = p.mode === 'window' ? null : p.start_min;
@@ -364,7 +371,7 @@ export function planTarget(raw: string, ref: string, deadlineRef = ref): PlanTar
   const span = start != null && end != null && end > start ? end - start : null;
   return {
     title: p.text || text,
-    date: p.day_offset != null ? addDays(ref, p.day_offset) : ref,
+    date: p.day_offset != null ? addDays(deadlineRef, p.day_offset - (start != null && start < cut * 60 ? 1 : 0)) : ref,
     start_time: start != null ? toHM(start) : null,
     // 跨过午夜写成 00:00：轴和 hmSpan 都按「次日零点」算，这一段本来就画得出来
     end_time: span != null ? toHM(end!) : null,
@@ -374,4 +381,18 @@ export function planTarget(raw: string, ref: string, deadlineRef = ref): PlanTar
     ...(p.due_offset != null && !p.day_raw && start == null && (!p.window || p.window.label === p.due_raw)
       ? { deadline_only: true } : {}),
   };
+}
+
+/** “半小时后跑步30分钟”的等待时间和用时分开解析。 */
+export function relativePlan(text: string, wall: string, now: number, cut: number) {
+  const match = text.match(/(半小时|\d+分钟|\d+小时)后/);
+  if (!match) return null;
+  const delta = match[1] === '半小时' ? 30 : parseInt(match[1]) * (match[1].endsWith('小时') ? 60 : 1);
+  if (!Number.isSafeInteger(delta) || delta > 3650 * 1440) return null;
+  const rest = cleanText(text, match[0]);
+  const parsed = parseQuick(rest.replace(/半小时/g, '30分钟'), undefined, wall);
+  const clock = now + delta;
+  return { title: parsed.text || rest, start: clock % 1440, minutes: parsed.minutes,
+    date: addDays(wall, Math.floor((clock - cut * 60) / 1440)), window: null,
+    due: parsed.due_offset != null ? addDays(wall, parsed.due_offset) : null, deadline: false };
 }

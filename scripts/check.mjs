@@ -52,16 +52,16 @@ for (const f of themeFiles) {
 }
 add('--f-display 只配 ≥15px', serifBad.length === 0, serifBad.join(' | ') || '全部合规');
 
-/* 3b. B 档（11-24 定）：标题靠字号＋字重，衬线不许悄悄长回来 */
+/* 3b. 宋体集中在标题 token，正文与元信息沿用无衬线。 */
 const serifBack = [];
 for (const f of themeFiles) {
   readFileSync(f, 'utf8').split('\n').forEach((line, i) => {
     if (!/serif|Georgia|Songti|STSong|SimSun/.test(line)) return;
-    if (line.includes('sans-serif')) return;              // 无衬线栈里也含 "serif" 四个字母，只认结尾那个
+    if (line.includes('sans-serif') || /^\s*--f-display:/.test(line)) return;
     serifBack.push(rel(f) + ':' + (i + 1) + ' ' + line.trim().slice(0, 44));
   });
 }
-add('屏上无衬线（B 档）', serifBack.length === 0, serifBack.join(' | ') || '0 处命中');
+add('宋体只在标题字体 token 声明', serifBack.length === 0, serifBack.join(' | ') || '正文沿用无衬线');
 
 /* 4. 动作白名单：detect.ts 里每个 action_id 都要在 UI 层出现过（闸门 4） */
 const actBlock = /export const ACTIONS[^=]*= \{([\s\S]*?)\n\};/.exec(readFileSync(join(root, 'src/core/detect.ts'), 'utf8'))[1];
@@ -228,6 +228,13 @@ add('弹层不断言可空 prop', bangProps.length === 0,
    HTTP 缓存，于是整站可以一直停在旧版本上（11-26 线上 ?demo=1 铺不出数据，最可能就是
    这个：curl 拿到的是新产物，浏览器跑的是旧的）。带哈希的资源不在此列——它们换内容就换名字。 */
 const swSrc = existsSync(join(root, 'public/sw.js')) ? readFileSync(join(root, 'public/sw.js'), 'utf8') : '';
+const assetDir = join(root, 'dist/assets');
+const workerPath = join(root, 'dist/sw.js');
+const builtWorker = existsSync(workerPath) ? readFileSync(workerPath,'utf8') : '';
+const bundles = existsSync(assetDir) ? walk(assetDir).filter(file=>/\.(js|css)$/.test(file)) : [];
+const missingAssets = bundles.filter(file=>!builtWorker.includes(JSON.stringify(rel(file).slice('dist/'.length))));
+add('离线清单覆盖全部页面脚本与样式', bundles.length>0 && !missingAssets.length && builtWorker.includes('...ASSETS'),
+  missingAssets.length ? missingAssets.map(rel).join(' ') : bundles.length+' 个构建资源');
 const navBlock = /req\.mode === 'navigate'[\s\S]{0,400}/.exec(swSrc)?.[0] ?? '';
 add('SW 导航绕过 HTTP 缓存', /cache:\s*'no-cache'/.test(navBlock),
   navBlock ? (/cache:\s*'no-cache'/.test(navBlock) ? 'navigate 分支带 no-cache 重验证' : 'navigate 分支里没有 no-cache，index.html 会被 HTTP 缓存钉在旧版本') : 'public/sw.js 里找不到 navigate 分支');

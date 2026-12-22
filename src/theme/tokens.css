@@ -1,41 +1,47 @@
 /* DayDiff 设计 token —— design.md §4 的唯一实现处
  * §9 验收要求：src/ 下除本目录外不得出现裸 hex / 裸 28px|64px|56px。
- * C2 落地版：0 webfont（中文衬线全量 ≈1MB，会顶穿 §7 的 200KB 首包），纸感靠颜色、网格、方角、等宽数字撑。
+ * 页面标题使用系统宋体，正文使用系统黑体，无需下载字体。
  */
 
 :root {
   /* §4.3 字体：变量必须声明在 :root */
-  --f-body: -apple-system, "PingFang SC", "HarmonyOS Sans SC", "MiSans", "Microsoft YaHei", sans-serif;
-  /* 11-24 定 B 档：标题不再用衬线，靠字号＋字重撑。变量名留着，是为了让 6 处标题一次换完 */
-  --f-display: -apple-system, "PingFang SC", "HarmonyOS Sans SC", "MiSans", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
+  --f-body: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Noto Sans SC", "Segoe UI", system-ui, sans-serif;
+  --f-display: "Songti SC", "Noto Serif CJK SC", "Noto Serif SC", "Source Han Serif SC", "SimSun", serif;
   --f-num: var(--f-body);
 
-  /* DayDiff 风格参考的浅色底与语义色 */
-  --bg: #F6F5F1;
-  --surface: #FFFFFF;
-  --border: #E8E6DF;
-  --grid: #ECEAE4;
-  --neutral-soft: #EFEEE9;
-  --ink-1: #22252B;
-  --ink-2: #606872;
-  --ink-3: #90959C;
-  --accent: #2E6F6B;
-  --accent-soft: #E4EFED;
-  --on-accent: #FFFFFF;
-  --plan: #3F5E8C;
-  --plan-soft: #E4EAF3;
-  --actual: #8A5C33;
-  --baseline: #B8B8AE;
-  --routine: #2E6F6B;
+  --stage: #E2E8DF;
+  --stage-glow: rgb(255 255 255 / .88);
+  --bg: #EDF2EA;
+  --surface: #FBFDF9;
+  --border: #DCE4D7;
+  --border-strong: #C7D3C1;
+  --grid: #E4EBDF;
+  --neutral-soft: #F2F7EF;
+  --ink-1: #1B2A22;
+  --ink-2: #4B5A51;
+  --ink-3: #68746B;
+  --accent: #245949;
+  --accent-hover: #1B4638;
+  --accent-soft: #E3EFE5;
+  --on-accent: #F4F8F3;
+  --brand: #245949;
+  --on-brand: #ECF5EE;
+  --overlay: rgb(16 26 20 / .46);
+  --plan: #356B78;
+  --plan-soft: #E5EFF1;
+  --actual: #835E47;
+  --baseline: #ABB8A8;
+  --routine: var(--accent);
   --routine-soft: var(--accent-soft);
-  --notice-soft: #F6EDD9;
-  --notice-ink: #8A6414;
-  --urgent-soft: #F5E4DD;
-  --warn-ink: #9A4630;
-  --done-soft: #E3EFE5;
-  --done-border: #C4DACB;
-  --done-mark: #6FA37F;
-  --icon-button: #737983;
+  --notice-soft: #F6EDD8;
+  --notice-line: #E6D5AD;
+  --notice-ink: #7A5A1C;
+  --urgent-soft: #F8E7E0;
+  --warn-ink: #9B4634;
+  --done-soft: var(--accent-soft);
+  --done-border: #B6CCBD;
+  --done-mark: #6F9A7E;
+  --icon-button: var(--ink-3);
 
   /* 时间轴用独立的计划色和实录色，入口动作继续用青绿 */
   --actual-soft: color-mix(in srgb, var(--actual) 7%, var(--surface));
@@ -44,12 +50,12 @@
   --hairline: color-mix(in srgb, var(--border) 70%, transparent);
 
   /* §4.2 七桶色块 + 文字（浅底文字）；三重编码规则：色 + 形/纹理 + 文字图标，缺一不可 */
-  --b-done: #6FA37F;      --b-done-ink: #3D6F4F;
-  --b-over: #BD8F3C;      --b-over-ink: #8A6414;
-  --b-early: #5D80AB;     --b-early-ink: #3F5E8C;
+  --b-done: var(--done-mark); --b-done-ink: var(--accent);
+  --b-over: #BD8F3C;      --b-over-ink: var(--notice-ink);
+  --b-early: #5D80AB;     --b-early-ink: var(--plan);
   --b-defer: #818089;     --b-defer-ink: #5F5E6A;
-  --b-miss: #B1604C;      --b-miss-ink: #9A4630;
-  --b-unknown: #7E817F;   --b-unknown-ink: #606872;
+  --b-miss: #B1604C;      --b-miss-ink: var(--warn-ink);
+  --b-unknown: #7E817F;   --b-unknown-ink: var(--ink-2);
   --b-unplanned: #A6773F; --b-unplanned-ink: #7F5A2C;
   --b-fill: 12%;
 
@@ -60,60 +66,61 @@
   --tap: 44px;                          /* 触控目标只扩可点区，不拉视觉高度 */
 
   --sp-1: 4px; --sp-2: 8px; --sp-3: 12px; --sp-4: 16px; --sp-6: 24px; --sp-8: 32px;
-  --pad-page: 20px;
+  --pad-page: 18px;
   --pad-card: var(--sp-4);
   --nav-height: 60px;
   --dock-height: calc(var(--tap) + var(--sp-2) * 2);
   --tile: 44px;
 
-  --r-block: 8px; --r-chip: 999px; --r-card: 17px; --r-sheet: 23px; --r-phone: 13px;
-  --sh-pop: 0 8px 26px rgba(34, 37, 43, 0.13);
+  --r-block: 10px; --r-chip: 999px; --r-card: 17px; --r-sheet: 22px; --r-phone: 12px;
+  --sh-card: 0 1px 2px rgb(26 52 38 / .05);
+  --sh-pop: 0 6px 18px rgb(26 52 38 / .12);
 
   /* §4.5 动效 */
   --dur-move: 150ms; --dur-pop: 200ms; --ease-out: ease-out;
   --stagger: 30ms; --stagger-max: 8;
 
   --fs-meta: .8125rem; --fs-body: .9375rem; --fs-card: 1.125rem;
-  --fs-page: 1.875rem; --fs-date: 1.625rem; --fs-compact: .75rem;
+  --fs-page: 1.7rem; --fs-date: 1.5rem; --fs-compact: .75rem;
   --fs-num-lg: 1.5rem; --fs-num-xl: 2.125rem;
   --lh-body: 1.45; --lh-title: 1.2;
 }
 
-/* §4.6 深色＝夜账本：变量级切换，组件不动。暖黑而非纯黑（纯黑会让账本变终端） */
+/* 夜账本 */
 [data-theme="dark"] {
   color-scheme: dark;
-  --bg: #1A1814;
-  --surface: #24221D;
-  --border: #3C3931;
-  --grid: #322F28;
-  --neutral-soft: #37352E;
-  --ink-1: #F1EEE6;
-  --ink-2: #BCB9AF;
-  --ink-3: #88867B;
-  --accent: #8BC8C0;
-  --accent-soft: #283E39;
-  --on-accent: #181E1B;
-  --plan: #A9BCDF;
-  --plan-soft: #2E3849;
-  --actual: #DBAE7B;
-  --routine: #8BC8C0;
-  --notice-soft: #41351D;
-  --notice-ink: #E7C479;
-  --urgent-soft: #473127;
-  --warn-ink: #F0A890;
-  --done-soft: #293B2E;
+  --stage: #0F130F;
+  --stage-glow: rgb(120 160 135 / .14);
+  --bg: #161C18;
+  --surface: #1F2721;
+  --border: #2E3A31;
+  --border-strong: #3C4A40;
+  --grid: #1B221D;
+  --neutral-soft: #252F27;
+  --ink-1: #E8EFE8;
+  --ink-2: #B6C4B8;
+  --ink-3: #8A998D;
+  --accent: #8FC1A6;
+  --accent-hover: #A9D4BA;
+  --accent-soft: #26332A;
+  --on-accent: #10160F;
+  --brand: #2F6B57;
+  --overlay: rgb(4 10 6 / .5);
+  --plan: #93BFCC;
+  --plan-soft: #1D2B30;
+  --actual: #CDA487;
+  --notice-soft: #2C2A1D;
+  --notice-line: #46401F;
+  --notice-ink: #E0B96A;
+  --urgent-soft: #2C221E;
+  --warn-ink: #E09884;
   --done-border: #496755;
-  --done-mark: #89B796;
-  --icon-button: #BDB9AF;
+  --done-mark: #88B598;
   --baseline-fill: color-mix(in srgb, var(--baseline) 26%, var(--surface));
   --gap-line: color-mix(in srgb, var(--ink-3) 62%, transparent);
-  --sh-pop: 0 10px 28px rgba(0, 0, 0, 0.5), 0 1px 2px rgba(0, 0, 0, 0.4);
-  --b-done-ink: #A1CFAD;
-  --b-over-ink: #E0B44E;
-  --b-early-ink: #86BEDB;
+  --sh-card: 0 1px 2px rgb(0 0 0 / .14);
+  --sh-pop: 0 8px 20px rgb(0 0 0 / .26);
   --b-defer-ink: #B9B6C3;
-  --b-miss-ink: #F0A890;
-  --b-unknown-ink: #A9A392;
   --b-unplanned-ink: #D3A05E;
   --b-fill: 18%;
 }

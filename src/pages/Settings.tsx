@@ -3,14 +3,15 @@
  * 所有默认值都来自代码里那一张表（DEFAULT_SETTINGS / REMINDER_RULES），
  * 页面只负责把它们摊开，绝不另写一份数字（否则改一处就会分叉）。
  */
-import { useRef, useState } from 'react';
-import { invalidate, runAction, useLive } from '../ui/live';
-import { all, clearAll, count, settingGet, settingSet } from '../db/db';
+import { exportFile } from '../ui/exportFile';
+import { useEffect, useRef, useState } from 'react';
+import { invalidate, onForeground, runAction, useLive } from '../ui/live';
+import { all, count, settingGet, settingSet } from '../db/db';
 import { DEFAULT_SETTINGS } from '../db/db';
 import { ensureReminders, reminderSettings, silenceReminder, wakeReminder } from '../db/notify';
 import { listDetectors, setDetectorEnabled, silentFor, wakeDetector } from '../db/insight';
 import { REMINDER_RULES } from '../core/reminder';
-import { backupFilename, buildCsv, buildFeedIcs, buildSnapshot, parseSnapshot, readRecoverySnapshot, restoreSnapshot, saveAsFile, type Snapshot } from '../db/portable';
+import { backupFilename, buildCsv, buildFeedIcs, buildSnapshot, parseSnapshot, readRecoverySnapshot, restoreSnapshot, type Snapshot } from '../db/portable';
 import { addDays } from '../core/date';
 import { todayLedger } from '../db/day';
 import { retireTemplate } from '../db/routine';
@@ -20,12 +21,15 @@ import { TemplatePicker } from '../ui/TemplatePicker';
 import { Bell, ChevronRight, Database, Moon, Palette, Sparkles } from 'lucide-react';
 import { LlmPanel } from '../ui/LlmPanel';
 import { askNotify, notifyState, primeAlarms } from '../ui/alarm';
-import { isAndroid, nativeAsk, nativeCheck } from '../core/native';
+import { isAndroid, loadNotifications, nativeAsk, nativeCheck } from '../core/native';
 import { MUST_NOTIFY_SETTING } from '../core/mustNotify';
 import { Section, Skeleton } from '../ui/bits';
 import { Sheet } from '../ui/sheet';
 import { toast } from '../ui/toast';
 import { todayISO } from '../core/date';
+import { resetToExamples } from '../db/reset';
+import { installKb } from '../kb/loader';
+import { resetIndexCache } from '../kb/query';
 
 const KEY = 'daydiff.theme';
 
@@ -66,7 +70,25 @@ function MustNotifySettings() {
   const { data: enabled } = useLive(async () => (await settingGet(MUST_NOTIFY_SETTING)) === '1', [], false);
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState('');
-  if (!isAndroid()) return <p className="meta">「必须做」的后台定时通知可在 Android App 中开启。</p>;
+  const [exact, setExact] = useState<boolean | null>(null);
+  useEffect(() => {
+    if (!enabled || !isAndroid()) return;
+    let active = true;
+    const refresh = async () => {
+      if (document.hidden) return;
+      try {
+        const permission = await (await loadNotifications()).checkExactNotificationSetting();
+        if (active) setExact(permission.exact_alarm === 'granted');
+      } catch { if (active) setExact(null); }
+    };
+    void refresh();
+    const unsubscribe = onForeground(refresh);
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, [enabled]);
+  if (!isAndroid()) return <p className="meta">必须做、截止和跟进的后台通知可在 Android App 中开启。</p>;
 
   async function toggle() {
     setBusy(true);
@@ -89,20 +111,29 @@ function MustNotifySettings() {
 
   return <div className="col gap8">
     <div className="form-row">
-      <span>「必须做」定时通知</span>
+      <span>必须做、截止与跟进通知</span>
       <button className="btn btn--sm" type="button" aria-pressed={enabled} disabled={busy} onClick={() => void toggle()}>
         {enabled ? '关闭定时通知' : '开启定时通知'}
       </button>
     </div>
     <p className="meta">默认提前 15 分钟。未定时间的事在 16:30 合并提醒，点通知可打开事项或延后 30 分钟。</p>
+    {enabled && <div className="form-row">
+      <span className="meta">{exact ? '已允许精准提醒' : exact === false ? '普通提醒可能延迟' : '暂未确认精准提醒权限'}</span>
+      {exact === false && <button type="button" className="btn btn--sm" onClick={async () => {
+        try {
+          const result = await (await loadNotifications()).changeExactNotificationSetting();
+          setExact(result.exact_alarm === 'granted');
+          const { syncMustNotifications } = await import('../ui/mustNotify');
+          await syncMustNotifications();
+        } catch { setStatus('请在系统的「闹钟和提醒」中允许 DayDiff。'); }
+      }}>允许精准提醒</button>}
+    </div>}
     {status && <p className="meta warn-line" role="status">{status}</p>}
   </div>;
 }
 
 function applyTheme(mode: string) {
-  const dark = mode === 'dark' || (mode === 'auto' && window.matchMedia('(prefers-color-scheme: dark)').matches);
-  document.documentElement.dataset.theme = dark ? 'dark' : 'light';
-  try { localStorage.setItem(KEY, mode); } catch { /* 隐私模式写不进去，本次会话仍然生效 */ }
+  window.dispatchEvent(new CustomEvent('daydiff:theme', { detail: mode }));
 }
 
 export function SettingsPage() {
@@ -112,6 +143,8 @@ export function SettingsPage() {
   const [restoring, setRestoring] = useState(false);
   const [tplOpen, setTplOpen] = useState(false);
   const [confirmWipe, setConfirmWipe] = useState(false);
+  const [resetting, setResetting] = useState(false);
+  const [resetError, setResetError] = useState('');
   const [endTerm, setEndTerm] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
 
@@ -128,6 +161,7 @@ export function SettingsPage() {
   const { data: stat } = useLive(async () => ({
     routines: await count('routine'), tasks: await count('task'), logs: await count('log_entry'),
     slots: await count('plan_slot'), insights: await count('insight'),
+    constraints: await count('long_constraint'), constraintEvents: await count('constraint_event'),
   }), [], null);
   const { data: recovery } = useLive(readRecoverySnapshot, [], null);
 
@@ -143,6 +177,23 @@ export function SettingsPage() {
       setRestoreError('这份备份恢复失败，本机账本仍可使用。请检查备份或设备存储空间。');
     } finally {
       setRestoring(false);
+    }
+  }
+
+  async function resetData() {
+    if (resetting) return;
+    setResetting(true);
+    setResetError('');
+    try {
+      await runAction(resetToExamples);
+      setConfirmWipe(false);
+      toast('已恢复示例，原账本可在「数据与备份」找回');
+      void installKb().then(() => { resetIndexCache(); invalidate(); })
+        .catch(() => toast('词典稍后可通过刷新重新加载'));
+    } catch {
+      setResetError('重置未完成，原账本仍可使用。请再试一次。');
+    } finally {
+      setResetting(false);
     }
   }
 
@@ -188,7 +239,7 @@ export function SettingsPage() {
           <span>配色</span>
           <span className="seg">
             {['auto', 'light', 'dark'].map(v => (
-              <button key={v} aria-pressed={theme === v} onClick={() => { setTheme(v); applyTheme(v); }}>{v === 'auto' ? '跟随系统' : v === 'light' ? '米纸白昼' : '夜账本'}</button>
+              <button key={v} aria-pressed={theme === v} onClick={() => { setTheme(v); applyTheme(v); }}>{v === 'auto' ? '跟随系统' : v === 'light' ? '白昼' : '夜账本'}</button>
             ))}
           </span>
         </div>
@@ -274,21 +325,20 @@ export function SettingsPage() {
       <Section title="大模型" icon={Sparkles} hidden={sub !== 'llm'}><LlmPanel /></Section>
 
       <Section title="数据" icon={Database} hidden={sub !== 'data'} right={<span className="meta num">{stat ? stat.routines + ' 日常 · ' + stat.tasks + ' 事务 · ' + stat.slots + ' 计划 · ' + stat.logs + ' 实录' : ''}</span>}>
+        {!!stat?.constraints && <p className="meta num">长期约束 {stat.constraints} 条 · 记录 {stat.constraintEvents} 次</p>}
         <p className="meta">恢复前可核对内容，当前账本会自动保留一份。模型密钥需要在恢复后重新填写。</p>
         <div className="row wrap gap8">
           <button className="btn" onClick={async () => {
-            saveAsFile(backupFilename(todayISO()), 'application/json', JSON.stringify(await buildSnapshot()));
-            toast('已导出备份');
+            await exportFile(backupFilename(todayISO()), 'application/json', async () => JSON.stringify(await buildSnapshot()));
           }}>导出快照</button>
           <button className="btn" onClick={() => fileRef.current?.click()}>导入快照</button>
           {recovery && <button className="btn" onClick={() => {
             setRestoreError('');
             setRestore({ snapshot: recovery, source: '上次恢复前的本机账本' });
-          }}>恢复上次导入前的账本</button>}
+          }}>找回上次覆盖前的账本</button>}
           <button className="btn" onClick={async () => {
             const from = addDays(todayLedger(), -29);
-            saveAsFile('daydiff.csv', 'text/csv;charset=utf-8', '\ufeff' + await buildCsv(from, todayLedger()));
-            toast('已导出近 30 天的实录、计划与日账（Excel 可直接打开）');
+            await exportFile('daydiff.csv', 'text/csv;charset=utf-8', async () => '\ufeff' + await buildCsv(from, todayLedger()));
           }}>导出 CSV</button>
           {s.active_template ? (endTerm ? (
             <>
@@ -304,22 +354,12 @@ export function SettingsPage() {
             <button className="btn" onClick={() => setEndTerm(true)}>这学期结束</button>
           )) : null}
           <button className="btn" onClick={async () => {
-            saveAsFile('daydiff-' + todayLedger() + '.ics', 'text/calendar', await buildFeedIcs(30));
-            toast('已导出 30 天的日程与提前提醒，可导入系统日历');
+            await exportFile('daydiff-' + todayLedger() + '.ics', 'text/calendar', () => buildFeedIcs(30));
           }}>导出 .ics</button>
-          {confirmWipe ? (
-            <>
-              <button className="btn btn--danger" onClick={async () => {
-                await runAction(() => clearAll());
-                setConfirmWipe(false);
-                invalidate();
-                toast('已清空本机数据，只能靠导出的快照恢复');
-              }}>确认清空</button>
-              <button className="btn btn--quiet" onClick={() => setConfirmWipe(false)}>取消</button>
-            </>
-          ) : (
-            <button className="btn btn--danger" onClick={() => setConfirmWipe(true)}>清空本机数据</button>
-          )}
+          <button className="btn btn--danger" type="button" onClick={() => {
+            setResetError('');
+            setConfirmWipe(true);
+          }}>清空并恢复示例</button>
         </div>
         <input ref={fileRef} type="file" accept="application/json,.json" className="visually-hidden" onChange={async e => {
           const f = e.target.files?.[0];
@@ -334,6 +374,15 @@ export function SettingsPage() {
         }} />
       </Section>
 
+      <Sheet open={sub === 'data' && confirmWipe} title="清空本机数据？" dismissible={!resetting}
+        onClose={() => setConfirmWipe(false)} footer={<>
+          <button className="btn" type="button" disabled={resetting} onClick={() => setConfirmWipe(false)}>取消</button>
+          <button className="btn btn--danger" type="button" disabled={resetting} onClick={() => void resetData()}>
+            {resetting ? '正在恢复示例…' : '确认清空并恢复示例'}</button>
+        </>}>
+        <p>当前账本和应用设置会被初始示例替换，当前主题会保留。会自动保留覆盖前的账本，可在「数据与备份」找回。仅保留最近一次覆盖前的快照，模型密钥需重新填写。</p>
+        {resetError && <p className="warn-line" role="alert">{resetError}</p>}
+      </Sheet>
       <Sheet open={sub === 'data' && (!!restore || !!restoreError)} title={restore ? '核对备份内容' : '导入失败'}
         dismissible={!restoring}
         onClose={() => { if (!restoring) { setRestore(null); setRestoreError(''); } }}
@@ -348,6 +397,7 @@ export function SettingsPage() {
             <li>日常 {restore.snapshot.counts.routine ?? 0} 条</li>
             <li>计划 {restore.snapshot.counts.plan_slot ?? 0} 件</li>
             <li>实录 {restore.snapshot.counts.log_entry ?? 0} 笔</li>
+            <li>长期约束 {restore.snapshot.counts.long_constraint ?? 0} 条 · 记录 {restore.snapshot.counts.constraint_event ?? 0} 次</li>
           </ul>
           <p>恢复会替换本机账本。恢复前的数据之后可在「数据与备份」中找回。</p>
         </>}

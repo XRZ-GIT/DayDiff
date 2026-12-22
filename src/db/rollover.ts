@@ -67,7 +67,7 @@ export async function writeRollover(tx: IDBPTransaction<DayDiffDB, StoreName[], 
   const moves: Rollover[] = [];
   for (const [taskId, sources] of groups) {
     const task = await tasks.get(taskId);
-    if (!task || task.deadline_completed_on || ['done', 'dropped', 'someday'].includes(task.state)) continue;
+    if (!task || task.hold || sourceDate <= (task.recovered_through ?? '') || task.deadline_completed_on || ['done', 'dropped', 'someday'].includes(task.state)) continue;
     const source = [...sources].sort((a, b) => priorityRank(a) - priorityRank(b))[0];
     const target = asSlot({ ...source,
       id: 'p_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6),

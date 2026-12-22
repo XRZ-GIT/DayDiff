@@ -8,9 +8,8 @@
 	},
 	"plugins": {
 		"LocalNotifications": {
-			"smallIcon": "ic_stat_icon_config_sample",
-			"iconColor": "#488AFF",
-			"largeIcon": "ic_launcher"
+			"smallIcon": "ic_stat_daydiff",
+			"iconColor": "#245949"
 		}
 	},
 	"server": {

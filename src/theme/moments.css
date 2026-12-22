@@ -1,0 +1,47 @@
+.sprout-leaf, .sprout-bud, .sprout-bloom {
+  transform-origin: 50% 65%;
+  transform: scale(0);
+}
+.shell:has([data-growth="1"], [data-growth="2"], [data-growth="3"]) .sprout-leaf,
+.shell:has([data-growth="2"], [data-growth="3"]) .sprout-bud,
+.shell:has([data-growth="3"]) .sprout-bloom { transform: scale(1); }
+
+.moment { overflow: visible; pointer-events: none; }
+.moment-rays { opacity: 0; transform-origin: center; }
+.moment-cover { transform-origin: 5px center; }
+.moment-seal { transform-origin: center; }
+.miss-fade { color: var(--warn-ink); background: var(--urgent-soft); border-color: transparent; position: fixed; z-index: 31; pointer-events: none; }
+
+@media (prefers-reduced-motion: no-preference) {
+  .sprout-leaf, .sprout-bud, .sprout-bloom { transition: transform 420ms cubic-bezier(.2,.8,.35,1.3); }
+  .moment-tick { animation: ink-check 380ms ease-out both; }
+  .moment[data-kind="important"] { animation: ink-glow 680ms ease-out; border-radius: var(--r-chip); }
+  .moment-rays { animation: ink-rays 580ms 100ms ease-out; }
+  .moment-seal { animation: seal 460ms ease-out; }
+  .moment-cover { animation: shut-book 480ms ease-in-out both; }
+  .moment[data-kind="close"] .moment-tick { animation-delay: 400ms; }
+  .miss-fade { animation: clear-mark 460ms ease-out forwards; }
+}
+@keyframes ink-check {
+  from { stroke-dasharray: 26; stroke-dashoffset: 26; }
+  to { stroke-dasharray: 26; stroke-dashoffset: 0; }
+}
+@keyframes ink-glow {
+  35% { box-shadow: 0 0 var(--sp-3) var(--sp-1) color-mix(in srgb, var(--accent) 35%, transparent); }
+}
+@keyframes ink-rays {
+  from { transform: scale(.6); opacity: 0; }
+  35% { opacity: 1; }
+  to { transform: scale(1.65); opacity: 0; }
+}
+@keyframes seal {
+  from { transform: scale(1.4); opacity: 0; }
+  65% { transform: scale(.92); }
+}
+@keyframes shut-book {
+  from { transform: perspective(60px) rotateY(-155deg); }
+  to { transform: perspective(60px) rotateY(0); }
+}
+@keyframes clear-mark {
+  to { transform: translateY(calc(-1 * var(--sp-4))) scale(.75); opacity: 0; filter: blur(3px); }
+}

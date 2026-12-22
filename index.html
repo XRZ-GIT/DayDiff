@@ -3,15 +3,34 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <link rel="icon" type="image/svg+xml" href="./icon.svg" />
     <link rel="apple-touch-icon" href="./apple-touch-icon.png" />
-    <meta name="theme-color" content="#F6F5F1" media="(prefers-color-scheme: light)" />
-    <meta name="theme-color" content="#1A1814" media="(prefers-color-scheme: dark)" />
+    <meta name="theme-color" content="#EDF2EA" data-night="#161C18" />
     <meta name="description" content="DayDiff · 计划-实际对账本：把周期日常当分母，每天结一次账。" />
     <link rel="manifest" href="./manifest.webmanifest" />
     <title>DayDiff · 计划-实际对账本</title>
     <script>
-      // 深色 FOUC 防护：首帧前定 data-theme（design §4.6），禁止用 JS effect 切主题
-      (function () { try { var s = localStorage.getItem('daydiff.theme') || 'auto'; var d = s === 'dark' || (s === 'auto' && matchMedia('(prefers-color-scheme: dark)').matches); document.documentElement.dataset.theme = d ? 'dark' : 'light'; } catch (e) {} })();
+      // 首帧前同步页面主题和浏览器状态栏底色。
+      (() => {
+        const key = 'daydiff.theme';
+        const system = matchMedia('(prefers-color-scheme: dark)');
+        const bar = document.querySelector('meta[name="theme-color"]');
+        const day = bar.content;
+        let mode = 'auto';
+        try { mode = localStorage.getItem(key) || mode; } catch {}
+        function paint() {
+          const dark = mode === 'dark' || (mode === 'auto' && system.matches);
+          document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+          bar.content = dark ? bar.dataset.night : day;
+        }
+        window.addEventListener('daydiff:theme', event => {
+          mode = event.detail;
+          try { localStorage.setItem(key, mode); } catch {}
+          paint();
+        });
+        system.addEventListener('change', paint);
+        paint();
+      })();
     </script>
   </head>
   <body>

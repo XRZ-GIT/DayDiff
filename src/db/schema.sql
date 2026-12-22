@@ -42,6 +42,17 @@ CREATE TABLE task (
 CREATE INDEX idx_task_state ON task(state, due_date);
 CREATE INDEX idx_task_aspect ON task(aspect, state);
 
+CREATE TABLE long_constraint (
+  id TEXT PRIMARY KEY, title TEXT NOT NULL, start_date TEXT NOT NULL,
+  started_at TEXT NOT NULL, end_date TEXT, ended_at TEXT
+);
+CREATE TABLE constraint_event (
+  id TEXT PRIMARY KEY, constraint_id TEXT NOT NULL REFERENCES long_constraint(id),
+  date TEXT NOT NULL, occurred_at TEXT NOT NULL
+);
+CREATE INDEX idx_constraint_event_date ON constraint_event(date);
+CREATE INDEX idx_constraint_event_time ON constraint_event(constraint_id, occurred_at);
+
 CREATE TABLE plan_slot (
   id TEXT PRIMARY KEY, date TEXT NOT NULL, task_id TEXT, routine_id TEXT,
   start_time TEXT, end_time TEXT,

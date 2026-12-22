@@ -45,7 +45,29 @@ export interface RoutineRow {
 
 export interface PresetRow { id: string; name: string; params_json: string; applied_at: string | null }
 
+export type HoldKind = 'later' | 'waiting' | 'paused';
+export interface TaskProgress {
+  date: IsoDate;
+  at: string;
+  note: string;
+  amount?: number;
+  reason?: string;
+  slot?: string;
+}
+export interface TaskTarget { total: number; unit: string }
+export interface TaskCycle {
+  type: 'week' | 'month' | 'interval' | 'calendar';
+  value: number;
+  start: IsoDate;
+}
 export interface TaskRow {
+  hold?: { kind: HoldKind; follow?: IsoDate };
+  progress?: TaskProgress[];
+  target?: TaskTarget;
+  cycle?: TaskCycle;
+  alerts?: number[];
+  managed_step?: boolean;
+  finished_book?: IsoDate;
   id: string;
   title: string;
   notes: string | null;
@@ -59,6 +81,9 @@ export interface TaskRow {
   deadline_completed_on?: IsoDate;
   /** 只有墙上日期和账本日不同才记录，旧数据沿用完成日期。 */
   deadline_completed_ledger?: IsoDate;
+  /** 整理旧事项时只记录用户确认的日期，null 表示记不清。 */
+  recovered_done_on?: IsoDate | null;
+  recovered_through?: IsoDate;
   routine_id: string | null;
   parent_id: string | null;
   origin: 'manual' | 'voice' | 'ai_split' | 'calendar';
@@ -72,6 +97,22 @@ export interface TaskRow {
 }
 
 export type PlanPriority = 'must' | 'important' | 'normal';
+
+export interface LongConstraintRow {
+  id: string;
+  title: string;
+  start_date: IsoDate;
+  started_at: string;
+  end_date: IsoDate | null;
+  ended_at: string | null;
+}
+
+export interface ConstraintEventRow {
+  id: string;
+  constraint_id: string;
+  date: IsoDate;
+  occurred_at: string;
+}
 
 export interface PlanSlotRow {
   id: string;
@@ -174,6 +215,7 @@ export interface DiffReportRow {
   narrative: string | null;
   confirmed_at: string | null;
   rollover_checked?: true;
+  archived_review?: true;
   needs_recompute?: true;
   change_seq?: number;
   snapshot_fp?: string;

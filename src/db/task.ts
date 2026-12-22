@@ -67,7 +67,7 @@ export interface NewTask {
   aspect?: string | null;
 }
 
-function newTaskRow(init: NewTask): TaskRow {
+export function newTaskRow(init: NewTask): TaskRow {
   const now = new Date().toISOString();
   return {
     id: init.id ?? 't_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
@@ -146,16 +146,25 @@ export function finishDeadlineTask(id: string, date: string | null, book = date)
 }
 
 async function updateDeadline(id: string, change: (task: TaskRow) => TaskRow | null) {
-  const stores = ['task', 'plan_slot', 'diff_report'] as const;
+  const stores = ['task', 'plan_slot', 'diff_report', 'setting'] as const;
   const result = await transact([...stores], 'readwrite', async tx => {
     const tasks = tx.objectStore('task');
     const before = await tasks.get(id);
     const updated = before && change(before);
+    if (updated?.deadline_completed_on) {
+      const running = (await tx.objectStore('setting').get('timer_active'))?.value;
+      if (running && JSON.parse(running).task_id === id) return null;
+    }
     if (!before || !updated) return null;
-    const row = { ...updated, updated_at: new Date().toISOString() };
+    const row = { ...updated, ...(updated.deadline_completed_on ? {hold:undefined} : {}), updated_at: new Date().toISOString() };
     await tasks.put(row);
-    const dates = before.deadline_completed_on !== row.deadline_completed_on
-      ? (await tx.objectStore('plan_slot').index('by_task').getAll(id)).map(slot => slot.date) : [];
+    const dates:string[] = [];
+    const effective = row.deadline_completed_ledger ?? row.deadline_completed_on ?? before.deadline_completed_ledger ?? before.deadline_completed_on;
+    if (effective && before.deadline_completed_on !== row.deadline_completed_on) {
+      for (const s of await tx.objectStore('plan_slot').index('by_task').getAll(id)) {
+        if (s.date >= effective && !(await tx.objectStore('diff_report').get(s.date))?.confirmed_at) dates.push(s.date);
+      }
+    }
     await markReportsChanged(tx, ...dates);
     return { before, row, dates };
   });
@@ -165,9 +174,9 @@ async function updateDeadline(id: string, change: (task: TaskRow) => TaskRow | n
     const tasks = tx.objectStore('task');
     const current = await tasks.get(id);
     if (JSON.stringify(current) !== JSON.stringify(row)) return;
+    for (const date of dates) if ((await tx.objectStore('diff_report').get(date))?.confirmed_at) return;
     await tasks.put(before);
-    if (dates.length) await markReportsChanged(tx, ...dates,
-      ...(await tx.objectStore('plan_slot').index('by_task').getAll(id)).map(slot => slot.date));
+    if (dates.length) await markReportsChanged(tx, ...dates);
   }) };
 }
 
@@ -176,7 +185,7 @@ export async function planNewTask(task: NewTask, date: string, init: Partial<Pla
   return savePlan(newTaskRow(task), true, date, init, opts);
 }
 
-function draftPlanSlot(task: TaskRow, date: string, init: Partial<PlanSlotRow>, stamp: string) {
+export function draftPlanSlot(task: TaskRow, date: string, init: Partial<PlanSlotRow>, stamp: string) {
   const start = init.start_time ?? null, end = init.end_time ?? null;
   const span = start && end ? hmSpan(start, end) : null;
   return asSlot({
@@ -209,9 +218,10 @@ async function savePlan(task: TaskRow, isNew: boolean, date: string, init: Parti
       return { reason: 'duplicate' } as const;
     }
     const current = before ?? task;
+    if (current.deadline_completed_on || current.finished_book || current.hold && current.hold.kind !== 'later') return { reason: 'closed' } as const;
     const dueDate = opts.due_date ?? current.due_date;
     await tasks.put({
-      ...current, due_date: dueDate, concreteness: scored.result.score,
+      ...current, hold: undefined, due_date: dueDate, concreteness: scored.result.score,
       aspect: current.aspect ?? scored.row.aspect, entity: current.entity ?? scored.row.entity,
       verb_class: current.verb_class ?? scored.row.verb_class,
       state: current.state === 'vague' || current.state === 'someday' ? 'ready' : current.state,
@@ -224,11 +234,14 @@ async function savePlan(task: TaskRow, isNew: boolean, date: string, init: Parti
   if (write.reason) return { ok: false, reason: write.reason, score: scored.result.score, missing: [] };
   return {
     ok: true, slot, score: scored.result.score, missing: [],
-    revert: () => transact(['task', 'plan_slot', 'outcome', 'log_entry', 'diff_report'], 'readwrite', async tx => {
+    revert: () => transact(['task', 'plan_slot', 'outcome', 'log_entry', 'diff_report','setting'], 'readwrite', async tx => {
+      const running = (await tx.objectStore('setting').get('timer_active'))?.value;
+      if (running && JSON.parse(running).slot_id === slot.id) return;
       const slots = tx.objectStore('plan_slot');
-      if (!await slots.get(slot.id) || (await tx.objectStore('diff_report').get(date))?.confirmed_at) return;
+      if (JSON.stringify(await slots.get(slot.id)) !== JSON.stringify(slot) ||
+        (await tx.objectStore('diff_report').get(date))?.confirmed_at || await tx.objectStore('outcome').get(slot.id) ||
+        (await tx.objectStore('log_entry').index('by_task').getAll(task.id)).some(log=>log.date===date && log.created_at>=stamp)) return;
       await slots.delete(slot.id);
-      await tx.objectStore('outcome').delete(slot.id);
       const tasks = tx.objectStore('task');
       const current = await tasks.get(task.id);
       if (current && !write.before && current.updated_at === stamp
@@ -236,6 +249,8 @@ async function savePlan(task: TaskRow, isNew: boolean, date: string, init: Parti
         && !await tx.objectStore('log_entry').index('by_task').count(task.id)
         && !await tasks.index('by_parent').count(task.id)) {
         await tasks.delete(task.id);
+      } else if (current && write.before?.hold && !current.hold && current.updated_at === stamp) {
+        await tasks.put({ ...current, hold: write.before.hold, state: write.before.state, due_date: write.before.due_date });
       } else if (current && write.before && current.due_date === write.dueDate && current.due_date !== write.before.due_date) {
         await tasks.put({ ...current, due_date: write.before.due_date });
       }
@@ -332,7 +347,7 @@ export function splitTask(taskId: string, opts: SplitOptions = {}): Promise<Spli
  */
 async function saveSplit(taskId: string, opts: SplitOptions, firstPlan?: { date: string; init: Partial<PlanSlotRow> }): Promise<SplitResult | null> {
   const task = await get('task', taskId);
-  if (!task || task.state === 'done' || task.state === 'dropped') return null;
+  if (!task || task.parent_id || task.hold || task.deadline_completed_on || task.state === 'done' || task.state === 'dropped') return null;
   const est = task.estimate_min ?? CONCRETE.maxEstimate;
   const want = opts.parts ?? splitPlan(est, opts.each ?? 30).n;
   const parts = Math.min(6, Math.max(2, want));
@@ -343,7 +358,8 @@ async function saveSplit(taskId: string, opts: SplitOptions, firstPlan?: { date:
   for (let k = 0; k < parts; k++) {
     const tail = '（第 ' + (k + 1) + '/' + parts + '段）';
     const kid: TaskRow = {
-      ...task,
+      ...task, progress: undefined, target: undefined, alerts: undefined, cycle: undefined, hold: undefined,
+      deadline_tracked: undefined, deadline_completed_on: undefined, deadline_completed_ledger: undefined, managed_step: true,
       id: 't_' + splitId + '-' + (k + 1), title: task.title + tail,
       // 分数不写死：让重新评分给出它，判据改了这里不会分叉
       state: 'ready', concreteness: 0, parent_id: task.id,

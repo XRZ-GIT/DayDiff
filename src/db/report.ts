@@ -356,7 +356,13 @@ export async function comparePeriods(scope: Scope, start: string, end: string, b
 
 export async function reportYears(book: string): Promise<string[]> {
   const newest = Number(book.slice(0, 4));
-  const stored = (await (await getDb()).getAllKeys('diff_report')).filter(key => typeof key === 'string').map(key => String(key).slice(0, 4));
+  const db = await getDb();
+  const [reports, constraints] = await Promise.all([db.getAllKeys('diff_report'), db.getAll('long_constraint')]);
+  const stored = reports.filter(key => typeof key === 'string').map(key => key.slice(0, 4));
+  for (const rule of constraints) {
+    stored.push(rule.start_date.slice(0, 4));
+    if (rule.end_date) stored.push(rule.end_date.slice(0, 4));
+  }
   return [...new Set([...Array.from({ length: 5 }, (_, index) => String(newest - index)), ...stored])]
     .filter(year => /^\d{4}$/.test(year) && Number(year) <= newest).sort((a, b) => b.localeCompare(a));
 }

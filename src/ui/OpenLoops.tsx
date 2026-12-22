@@ -8,16 +8,17 @@ import { Hourglass, MoreHorizontal } from 'lucide-react';
 import type { LoopItem } from '../core/loops';
 import { dayWord } from '../core/date';
 import { loopNote, loopPrimary, loopsSummary, loopsTop } from '../core/loops';
-import { openLoops } from '../db/diff';
-import { dropTask, shiftManyToDate, shiftSlotToDate } from '../db/day';
+import { dropTask, shiftManyToDate } from '../db/day';
+import { shiftPlan } from './actions';
 import { Section } from './bits';
-import { invalidate, runAction, useLive } from './live';
+import { runAction } from './live';
 import { toast, undoable } from './toast';
 import { rule } from './JudgeCard';
 import { reviewActionLink } from './route';
 import { MissMark } from './PlanPriority';
 
 export interface OpenLoopsProps {
+  rows: LoopItem[];
   book: string;
   misses: ReadonlyMap<string, number>;
   scheduleDate: string;
@@ -29,10 +30,10 @@ export interface OpenLoopsProps {
 
 const WHY_ICON = { overdue: '!', due: '·', missed: '×', partial: '◐', unsettled: '?', never: '·' } as const;
 
-export function OpenLoops({ book, misses, scheduleDate, onPlace, onSplit }: OpenLoopsProps) {
+export function OpenLoops({ rows, book, misses, scheduleDate, onPlace, onSplit }: OpenLoopsProps) {
   const [open, setOpen] = useState<string | null>(null);
   const [showAll, setShowAll] = useState(false);
-  const { data: rows } = useLive<LoopItem[]>(() => openLoops(book), [book], []);
+  const [moving, setMoving] = useState<string | 'all' | null>(null);
   if (!rows.length) return null;
   const word = dayWord(scheduleDate, book);
   const due = (item: LoopItem) => item.status === 'overdue' || item.status === 'due';
@@ -42,16 +43,15 @@ export function OpenLoops({ book, misses, scheduleDate, onPlace, onSplit }: Open
   const movable = rows.filter(r => r.slot_id && r.status !== 'unsettled');
 
   const move = async (it: LoopItem) => {
-    const r = await runAction(() => shiftSlotToDate(it.slot_id!, scheduleDate));
-    setOpen(null);
-    if (!r) { toast('这条计划无法挪到' + word + '，可能已经排过或目标日期已结账'); return; }
-    await undoable('已挪到' + word + '，' + dayWord(it.date!, book) + '那格留着算欠过', r.revert);
+    if (moving || !it.slot_id) return;
+    setMoving(it.key);
+    try { if (await shiftPlan(it.slot_id, scheduleDate, it.title)) setOpen(null); }
+    finally { setMoving(null); }
   };
 
-  const markDone = async (it: LoopItem) => {
+  const markDone = async (it: LoopItem, button: HTMLElement) => {
     if (!it.slot_id || !it.date) return;
-    await rule({ plan_slot_id: it.slot_id, task_id: it.task_id }, it.date, 'done');
-    setOpen(null);
+    if (await rule({ plan_slot_id: it.slot_id, task_id: it.task_id, title: it.title }, it.date, 'done', button)) setOpen(null);
   };
 
   const giveUp = async (it: LoopItem) => {
@@ -61,10 +61,17 @@ export function OpenLoops({ book, misses, scheduleDate, onPlace, onSplit }: Open
   };
 
   const moveAll = async () => {
-    const r = await runAction(() => shiftManyToDate(movable.map(x => x.slot_id!), scheduleDate));
-    if (!r) { toast('没有可以顺延到' + word + '的事项'); return; }
-    invalidate();
-    await undoable('已把 ' + r.moved + ' 件挪到' + word, r.revert);
+    if (moving) return;
+    setMoving('all');
+    try {
+      const r = await runAction(() => shiftManyToDate(movable.map(x => x.slot_id!), scheduleDate));
+      if (!r) { toast('没有可以顺延到' + word + '的事项'); return; }
+      await undoable('已顺延 ' + r.moved + ' 件到' + word, r.revert);
+    } catch {
+      toast('顺延保存失败，请再试一次');
+    } finally {
+      setMoving(null);
+    }
   };
 
   return (
@@ -80,10 +87,10 @@ export function OpenLoops({ book, misses, scheduleDate, onPlace, onSplit }: Open
               </span>
               <span className="chip chip-sm" aria-hidden="true">{WHY_ICON[it.status]}</span>
               <button
-                className="btn btn--sm" type="button"
+                className="btn btn--sm" type="button" disabled={!!moving}
                 onClick={() => (loopPrimary(it) === 'shift' ? void move(it) : onPlace(it))}
               >
-                {loopPrimary(it) === 'shift' ? '挪到' + word : '排进空隙'}
+                {moving === it.key ? '顺延中…' : loopPrimary(it) === 'shift' ? '挪到' + word : '排进空隙'}
               </button>
               <button className="iconbtn" type="button" aria-label="别的去处" onClick={() => setOpen(open === it.key ? null : it.key)}>
                 <MoreHorizontal size={15} />
@@ -92,7 +99,7 @@ export function OpenLoops({ book, misses, scheduleDate, onPlace, onSplit }: Open
             {open === it.key && (
               <div className="row wrap gap8">
                 {it.slot_id && it.date && <>
-                  <button className="btn btn--sm btn--quiet" type="button" onClick={() => void markDone(it)}>其实做了</button>
+                  <button className="btn btn--sm btn--quiet" type="button" onClick={event => void markDone(it, event.currentTarget)}>其实做了</button>
                   <a className="btn btn--sm btn--quiet" href={reviewActionLink('ask.unknown', it.date, it.slot_id) ?? undefined}>去对账</a>
                 </>}
                 {it.task_id && <button className="btn btn--sm btn--quiet" type="button" onClick={() => { setOpen(null); onSplit(it); }}>拆小再排</button>}
@@ -103,7 +110,8 @@ export function OpenLoops({ book, misses, scheduleDate, onPlace, onSplit }: Open
         ))}
       </ul>
       <div className="row wrap gap8">
-        {movable.length > 1 && <button className="btn btn--sm" type="button" onClick={() => void moveAll()}>把没做成的 {movable.length} 件都挪到{word}</button>}
+        {movable.length > 1 && <button className="btn btn--sm" type="button" disabled={!!moving} onClick={() => void moveAll()}>
+          {moving === 'all' ? '顺延中…' : '把没做成的 ' + movable.length + ' 件都挪到' + word}</button>}
         {rows.length > shown.length && (
           <button className="btn btn--sm btn--quiet" type="button" onClick={() => setShowAll(true)}>还有 {rows.length - shown.length} 件</button>
         )}

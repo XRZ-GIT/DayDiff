@@ -93,7 +93,7 @@ async function todaySlots(date: string): Promise<ReminderSlot[]> {
   for (const s of slots as PlanSlotRow[]) {
     if (!s.task_id || s.shifted_to_date || moved.has(s.id)) continue;
     const t = byTask.get(s.task_id);
-    if (!t || t.deadline_completed_on || t.state === 'done' || t.state === 'dropped') continue;
+    if (!t || t.hold || t.deadline_completed_on || t.state === 'done' || t.state === 'dropped') continue;
     const decision = decisions.get(s.id);
     const st = decision?.state;
     out.push({
@@ -111,7 +111,7 @@ async function todaySlots(date: string): Promise<ReminderSlot[]> {
 async function vaguePile(date: string): Promise<ReminderVague[]> {
   const tasks = await all('task');
   return (tasks as TaskRow[])
-    .filter(t => t.state === 'vague' && !t.deadline_tracked)
+    .filter(t => t.state === 'vague' && !t.hold && !t.deadline_tracked)
     .map(t => ({ id: t.id, title: t.title, age_days: diffDays((t.created_at || date + 'T00:00:00').slice(0, 10), date), concreteness: t.concreteness }));
 }
 

@@ -71,6 +71,7 @@ export interface ReconcileInput {
   /** routine.id → category：底图只该是「被占用」那类日常，判定链每一层都要查得到 */
   routineCats?: Record<string, string>;
   /** 今日页的开放账本里，未记录的自主日常仍在等待执行或补记。 */
+  archived?: boolean;
   deferRoutineMisses?: boolean;
   /** 既有裁定：decided_by='user' 覆盖一切信号推断（analytics §3.0 信号表最后一行） */
   outcomes?: OutcomeRow[];
@@ -315,6 +316,7 @@ function classifyPlan(
   shiftedTo?: string,
   deferRoutineMisses?: boolean,
   deadlineReceipt = false,
+  archived = false,
 ): DiffItem {
   const planned = planMinutes(slot);
   const logs = hit?.logs ?? [];
@@ -350,14 +352,19 @@ function classifyPlan(
     return { ...base, bucket: 'shifted', outcome: 'shifted', confidence: 1,
       evidence: [{ signal: 'reschedule', strength: 'strong', value: 1, note: reason }], reason };
   }
-  if (task?.state === 'dropped') {
+  // 旧事项的最终去向不回填到过去每个计划，保留原有的人工判定与实录。
+  if ((archived || slot.date <= (task?.recovered_through ?? '')) && !hit && !deadlineReceipt) {
+    return { ...base, work: false, bucket: 'unknown', outcome: 'unknown', confidence: 0, evidence: [], reason: '已归档，未确认结果，不计入完成率' };
+  }
+  if (task?.state === 'dropped' && !task.recovered_through) {
     return { ...base, bucket: 'dropped', outcome: 'dropped', confidence: 1, evidence: [{ signal: 'task_dropped', strength: 'strong', value: 1, note: '你把这件事标成了不做了' }], reason: '主动放弃，进「一直没完成」，不算遗漏' };
   }
 
-  const completedOn = task?.deadline_completed_ledger ?? task?.deadline_completed_on;
+  const completedOn = task?.deadline_completed_ledger ?? task?.deadline_completed_on ?? task?.finished_book;
   if (completedOn && slot.date >= completedOn && (deadlineReceipt || !hit || hit.conf < CONFIRM_CONFIDENCE)) {
     const state = deadlineReceipt ? 'done' : 'excluded';
-    const reason = state === 'done' ? '已在截止事项里标记完成' : '截止事项已完成，这条排期不再计入';
+    const reason = task?.finished_book ? (state === 'done' ? '已完成整个目标' : '目标已结束，这条排期不再计入') :
+      state === 'done' ? '已在截止事项里标记完成' : '截止事项已完成，这条排期不再计入';
     return { ...base, bucket: state, outcome: state, confidence: 1,
       evidence: [{ signal: 'explicit_confirm', strength: 'strong', value: 1, note: reason }], reason };
   }
@@ -372,7 +379,7 @@ function classifyPlan(
           note: '这件没定时长，按有没有记录算（匹配第 ' + hit.step + ' 步，置信 ' + Math.round(hit.conf * 100) + '%）' }],
         reason: confident ? '没定时长，有实录对上就算做了' : '没定时长，且只是猜对上号——要你点一下才算' };
     }
-    const bucket = bucketOfRatio(planned, actual, task?.state === 'done');
+    const bucket = bucketOfRatio(planned, actual, task?.state === 'done' && (!task.finished_book || slot.date >= task.finished_book));
     if (bucket === 'unfinished') {
       return { ...base, bucket: 'unknown', outcome: 'unknown', confidence: hit.conf,
         evidence: [], reason: '已有实录，请确认是做完了还是只做了一部分' };
@@ -564,7 +571,7 @@ export function reconcileDay(input: ReconcileInput): ReconcileResult {
   const deadlineReceipts = new Map<string, { id: string; rank: number; start: string }>();
   for (const slot of active) {
     const task = taskOf(slot.task_id);
-    if (!task || (task.deadline_completed_ledger ?? task.deadline_completed_on) !== slot.date) continue;
+    if (!task || (task.deadline_completed_ledger ?? task.deadline_completed_on ?? task.finished_book) !== slot.date) continue;
     const ruled = ruledBy.get(slot.id);
     const explicit = ruled?.decided_by === 'user' && ruled.state !== 'unknown';
     const rank = explicit ? (ruled.state === 'done' || ruled.state === 'done_inferred' ? 2 : -1) : bySlot.get(slot.id)?.conf ?? 0;
@@ -583,7 +590,7 @@ export function reconcileDay(input: ReconcileInput): ReconcileResult {
     lowDensity,
     logCnt: input.logs.length,
     medianLogCnt: median,
-  }, shiftedSlots.get(slot.id), input.deferRoutineMisses, deadlineReceipts.get(slot.task_id ?? '')?.id === slot.id));
+  }, shiftedSlots.get(slot.id), input.deferRoutineMisses, deadlineReceipts.get(slot.task_id ?? '')?.id === slot.id, input.archived));
   const unplanned = restLogs.map(log => unplannedItem(log, taskOf(log.task_id)));
   const metrics = dayMetrics(items, unplanned, baselineSlots, baselineLogs, input.logs,
     new Set(planSlots.filter(s => s.source === 'routine').map(s => s.id)));

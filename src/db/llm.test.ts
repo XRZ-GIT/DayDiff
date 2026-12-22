@@ -3,7 +3,7 @@ import { clearAll, get, settingGet } from './db';
 import { commitQuickLog, quickDraft } from './day';
 import { settleDay } from './diff';
 import { getModelSettings, modelSuggestionAvailable, saveLlm, suggestTaskCategory, suggestTaskLink, testModelConnection } from './llm';
-import { draftReport, suggestActivityGroup, suggestReportQuery, suggestReportReview } from './llm';
+import { suggestSharedGoal, suggestSteps, weeklyStory, draftReport, suggestPlanWindow, suggestActivityGroup, suggestReportQuery, suggestReportReview } from './llm';
 import { parseRoutineNL } from './routine';
 import { planNewTask } from './task';
 
@@ -22,6 +22,59 @@ function mockReply(label: string) {
 }
 
 describe('模型使用边界', () => {
+  it('按需查找目标只发已展示的名称，限制候选数量，拒绝越界编号', async()=>{
+    const send=mockReply('2');
+    const choices=Array.from({length:10},(_,i)=>'候选'+i);
+    expect(await suggestSharedGoal('申请材料',choices)).toBeNull();
+    expect(send).not.toHaveBeenCalled();
+    await saveLlm(config);
+    expect(await suggestSharedGoal('申请材料',choices)).toBe(1);
+    const body=JSON.parse(String(send.mock.calls[0][1].body));
+    expect(body.task).toBe('task-goal');
+    expect(JSON.parse(body.text)).toEqual({title:'申请材料',choices:choices.slice(0,8).map((text,i)=>({option:String(i+1),text}))});
+    send.mockImplementationOnce(async()=>Response.json({label:'9'}));
+    expect(await suggestSharedGoal('申请材料',choices)).toBeNull();
+  });
+  it('建议步骤只发送名称，丢弃无效响应和链接',async()=>{
+    const send=mockReply('{"steps":["查找材料","核对数据"]}');
+    expect(await suggestSteps('交报告')).toBeNull();
+    expect(send).not.toHaveBeenCalled();
+    await saveLlm(config);
+    expect(await suggestSteps('交报告')).toEqual(['查找材料','核对数据']);
+    expect(JSON.parse(String(send.mock.calls[0][1].body)).text).toBe('交报告');
+    send.mockImplementationOnce(async()=>Response.json({steps:['http://invalid.example']}));
+    expect(await suggestSteps('交报告')).toBeNull();
+  });
+  it('故事只按合法编号重组本机片段，不能写入模型补充的事或数字', async () => {
+    const transport = mockReply('{"opening":1,"order":[2,1],"link":1,"text":"臆测10件"}');
+    const scenes = ['完成了阅读', '推进了报告'];
+    expect(await weeklyStory(scenes)).toBeNull();
+    await saveLlm(config);
+    expect(await weeklyStory([])).toBeNull();
+    expect(await weeklyStory(Array(7).fill('重复'))).toBeNull();
+    expect(transport).not.toHaveBeenCalled();
+    expect(await weeklyStory(scenes)).toBe('翻开这一周的账本，你推进了报告。你还完成了阅读。');
+    const body = JSON.parse(String(transport.mock.calls[0][1].body));
+    expect(body.task).toBe('report-story');
+    expect(JSON.parse(body.text).scenes).toEqual(scenes);
+    expect((await getModelSettings()).history[0]?.purpose).toBe('每周生活故事');
+    for (const order of [[1, 1], [3], [0], [], ['1'], [1.5]]) {
+      transport.mockImplementationOnce(async () => Response.json({ opening: 1, order, link: 1 }));
+      expect(await weeklyStory(scenes)).toBeNull();
+    }
+    transport.mockImplementationOnce(async () => new Response('你做了十件事'));
+    expect(await weeklyStory(scenes)).toBeNull();
+  });
+  it('建议时段只发送本次输入，拒绝窗口以外的指令', async () => {
+    await saveLlm(config);
+    const transport = mockReply('晚上');
+    expect(await suggestPlanWindow('晚饭后散步')).toBe('晚上');
+    const body = JSON.parse(String(transport.mock.calls[0][1].body));
+    expect(body.text).toBe('晚饭后散步');
+    expect(body.task).toBe('plan-window');
+    transport.mockImplementationOnce(async () => new Response('直接创建明天三点的日程'));
+    expect(await suggestPlanWindow('找个时间')).toBeNull();
+  });
   it('报告建议限定在给出的编号或查询条件，周报草稿只提交选中的文字', async () => {
     const transport = mockReply('1');
     await saveLlm(config);

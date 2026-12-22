@@ -1,6 +1,8 @@
-import { addDays, dayKeyFor, isValidDate, PLAN_AHEAD_DAYS } from '../core/date';
+import { indexAlarms, planNotifications, type Scheduled } from '../core/notificationPlan';
+import { taskAlarms } from '../core/management';
+import { localISODate, addDays, dayKeyFor, isValidDate, PLAN_AHEAD_DAYS } from '../core/date';
 import { isAndroid, loadNotifications, nativeCheck } from '../core/native';
-import { isMustAlarmId, MUST_NOTIFY_SETTING, mustAlarmId, mustAlarms, SNOOZE_MINUTES, type MustAlarm, type MustSnooze } from '../core/mustNotify';
+import { isMustAlarmId, MUST_NOTIFY_SETTING, mustAlarms, SNOOZE_MINUTES, type MustSnooze } from '../core/mustNotify';
 import { all, byIndex, get, getDb, settingGet } from '../db/db';
 import { previewDay } from '../db/diff';
 import { toast } from './toast';
@@ -10,13 +12,7 @@ const ACTION_GROUP = 'daydiff-must-actions';
 const ACTION_SNOOZE = 'snooze-30';
 const SCHEDULED = 'daydiff.must-scheduled';
 
-type Scheduled = MustSnooze & { id: number };
-type Wanted = MustAlarm & { id: number; signature: string; revisions: Record<string, string> };
 type NextReminder = { enabled: boolean; bySlot: Map<string, number> };
-
-function alarmRevisionKey(date: string, id: string, revisions?: Record<string, string>): string {
-  return JSON.stringify([date, id, revisions?.[id] ?? '']);
-}
 
 function snoozesFor(book: string): MustSnooze[] {
   try {
@@ -32,6 +28,31 @@ function scheduledAlarms(): Scheduled[] {
   } catch { return []; }
 }
 
+async function loadWanted(now: Date, exact: boolean) {
+  const cut = Number(await settingGet('day_cut_hour') ?? '4');
+  const book = dayKeyFor(now, cut);
+  const range = IDBKeyRange.bound(book, addDays(book, PLAN_AHEAD_DAYS));
+  const [slots, tasks, reports] = await Promise.all([
+    byIndex('plan_slot', 'by_date', range), all('task'),
+    (await getDb()).getAll('diff_report', range),
+  ]);
+  const taskById = new Map(tasks.map(task => [task.id, task]));
+  const closed = new Set(reports.filter(report => report.confirmed_at).map(report => report.date));
+  const forwarded = new Set(slots.flatMap(slot => slot.shifted_from_id ? [slot.shifted_from_id] : []));
+  const candidates = slots.filter(slot => slot.priority === 'must' && !slot.shifted_to_date && !closed.has(slot.date) && !forwarded.has(slot.id));
+  const reviewed = candidates.some(slot => slot.date === book) ? await previewDay(book) : null;
+  const resolved = new Set(reviewed?.items.filter(row =>
+    ['done', 'overrun', 'early', 'partial', 'missed', 'excluded', 'dropped'].includes(row.bucket)).map(row => row.plan_slot_id));
+  const plans = candidates.flatMap(slot => {
+    const task = slot.task_id ? taskById.get(slot.task_id) : undefined;
+    return resolved.has(slot.id) || task?.hold || task?.deadline_completed_on || task?.state === 'done' || task?.state === 'dropped'
+      ? [] : [{ slot, title: task?.title ?? '打开今日计划查看' }];
+  });
+  const revisionBySlot = new Map(plans.map(({ slot }) => [slot.id, slot.reminder_revision]));
+  const alarms = [...mustAlarms(plans, cut, snoozesFor(book)), ...taskAlarms(tasks, localISODate(now))];
+  return { book, wanted: indexAlarms(alarms, revisionBySlot, exact) };
+}
+
 async function sync(): Promise<NextReminder> {
   const notifications = await loadNotifications();
   const now = new Date();
@@ -41,63 +62,27 @@ async function sync(): Promise<NextReminder> {
   const visible = delivered.notifications.filter(row => isMustAlarmId(row.id));
   const saved = scheduledAlarms();
   const bySlot = new Map<string, number>();
+  const pendingIds = new Set(ours.map(row => row.id));
+  const elapsed = saved.filter(row => row.at <= now.getTime() && !pendingIds.has(row.id));
   if (!enabled) {
     const ids = [...new Set([...ours, ...visible].map(row => row.id))];
     if (ids.length) await notifications.cancel({ notifications: ids.map(id => ({ id })) });
-    if (saved.length) localStorage.setItem(SCHEDULED, JSON.stringify(saved.filter(row => row.at <= now.getTime() && !ours.some(pending => pending.id === row.id))));
+    if (saved.length) localStorage.setItem(SCHEDULED, JSON.stringify(elapsed));
     return { enabled, bySlot };
   }
-  const cut = Number(await settingGet('day_cut_hour') ?? '4');
-  const book = dayKeyFor(now, cut);
-  const window = IDBKeyRange.bound(book, addDays(book, PLAN_AHEAD_DAYS));
-  const [slots, tasks, reports] = await Promise.all([
-    byIndex('plan_slot', 'by_date', window), all('task'),
-    (await getDb()).getAll('diff_report', window),
-  ]);
-  const taskById = new Map(tasks.map(task => [task.id, task]));
-  const closed = new Set(reports.filter(report => report.confirmed_at).map(report => report.date));
-  const forwarded = new Set(slots.flatMap(slot => slot.shifted_from_id ? [slot.shifted_from_id] : []));
-  const candidates = slots.filter(slot => slot.priority === 'must' && !slot.shifted_to_date && !closed.has(slot.date) && !forwarded.has(slot.id));
-  const reviewed = candidates.some(slot => slot.date === book) ? await previewDay(book) : null;
-  const resolved = new Set(reviewed?.items.filter(row =>
-    ['done', 'overrun', 'early', 'excluded', 'dropped'].includes(row.bucket)).map(row => row.plan_slot_id));
-  const plans = candidates.flatMap(slot => {
-    const task = slot.task_id ? taskById.get(slot.task_id) : undefined;
-    return resolved.has(slot.id) || task?.deadline_completed_on || task?.state === 'done' || task?.state === 'dropped'
-      ? [] : [{ slot, title: task?.title ?? '打开今日计划查看' }];
-  });
-  const revisionBySlot = new Map(plans.map(({ slot }) => [slot.id, slot.reminder_revision]));
-  const wanted = new Map<number, Wanted>();
-  for (const alarm of mustAlarms(plans, cut, snoozesFor(book))) {
-    const revisions = Object.fromEntries(alarm.ids.flatMap(id => {
-      const revision = revisionBySlot.get(id);
-      return revision ? [[id, revision] as const] : [];
-    }));
-    const key = Object.keys(revisions).length ? alarm.key + ':' + JSON.stringify(revisions) : alarm.key;
-    let id = mustAlarmId(key);
-    while (wanted.has(id)) id = mustAlarmId(key + ':' + id);
-    const signature = JSON.stringify([key, alarm.at, alarm.ids]);
-    wanted.set(id, { ...alarm, id, signature, revisions });
-  }
-  const old = new Map(ours.map(row => [row.id, row]));
-  const sent = saved.filter(row => row.date >= book && row.at <= now.getTime() && !old.has(row.id));
-  const sentKeys = new Set(sent.flatMap(row => row.ids.map(id => alarmRevisionKey(row.date, id, row.revisions))));
-  const current = (row: { id: number; title?: string; body?: string; extra?: { signature?: string } }) => {
-    const entry = wanted.get(row.id);
-    return !!entry && entry.title === row.title && entry.body === row.body && (!row.extra || entry.signature === row.extra.signature);
-  };
-  const cancel = [...new Set([...ours, ...visible].filter(row => !current(row)).map(row => row.id))];
-  if (cancel.length) await notifications.cancel({ notifications: cancel.map(id => ({ id })) });
-  const add = [...wanted.values()].filter(alarm => alarm.at > now.getTime() && !visible.some(row => row.id === alarm.id && current(row))
-    && (!old.has(alarm.id) || cancel.includes(alarm.id)) &&
-    (alarm.key.startsWith('later:') || alarm.ids.some(id => !sentKeys.has(alarmRevisionKey(alarm.date, id, alarm.revisions)))));
+  const exact = await notifications.checkExactNotificationSetting()
+    .then(result => result.exact_alarm === 'granted').catch(() => false);
+  const { book, wanted } = await loadWanted(now, exact);
+  const sent = elapsed.filter(row => row.date >= book);
+  const { cancel, keep, add } = planNotifications(wanted, ours, visible, sent, now.getTime());
+  if (cancel.size) await notifications.cancel({ notifications: [...cancel].map(id => ({ id })) });
   const scheduled = add.length ? await notifications.schedule({ notifications: add.map(alarm => ({
-    id: alarm.id, title: alarm.title, body: alarm.body, actionTypeId: ACTION_GROUP,
+    id: alarm.id, title: alarm.title, body: alarm.body, actionTypeId: alarm.key.startsWith('management:') ? undefined : ACTION_GROUP,
     schedule: { at: new Date(alarm.at), allowWhileIdle: true },
     extra: { date: alarm.date, ids: alarm.ids, signature: alarm.signature, revisions: alarm.revisions },
   })) }) : null;
   const added = new Set(scheduled?.notifications.map(row => row.id));
-  const pendingNow = [...wanted.values()].filter(row => added.has(row.id) || (old.has(row.id) && !cancel.includes(row.id)));
+  const pendingNow = [...wanted.values()].filter(row => added.has(row.id) || keep.has(row.id));
   for (const alarm of pendingNow) {
     if (alarm.at > now.getTime()) for (const id of alarm.ids) bySlot.set(id, alarm.at);
   }
@@ -121,6 +106,10 @@ export async function listenMustNotifications() {
     const { date, ids, revisions } = event.notification.extra ?? {};
     if (typeof date !== 'string' || !isValidDate(date) || !Array.isArray(ids) ||
       !ids.length || !ids.every(id => typeof id === 'string')) return;
+    if (ids.every(id=>id.startsWith('task:'))) {
+      window.location.hash = ids.length === 1 ? '#/tasks?id='+encodeURIComponent(ids[0].slice(5)) : '#/tasks?filter='+encodeURIComponent('待跟进');
+      return;
+    }
     if (event.actionId === ACTION_SNOOZE) {
       try {
         const now = new Date();
@@ -138,7 +127,8 @@ export async function listenMustNotifications() {
           toast('这条提醒的设置已更新');
           return;
         }
-        const next = snoozesFor(book).map(row => ({ ...row, ids: row.ids.filter(id => !matching.includes(id)) }))
+        const matchingIds = new Set(matching);
+        const next = snoozesFor(book).map(row => ({ ...row, ids: row.ids.filter(id => !matchingIds.has(id)) }))
           .filter(row => row.ids.length);
         localStorage.setItem(SNOOZES, JSON.stringify([...next, { date, ids: matching, at, revisions }]));
         await plugin.cancel({ notifications: [{ id: event.notification.id }] });

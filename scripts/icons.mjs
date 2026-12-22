@@ -1,18 +1,71 @@
 /**
- * A5：生成主屏图标需要的 PNG（192 / 512 / 180 apple-touch）。
- * 手写编码器（zlib deflate ＋ CRC32）是为了不引入任何图形依赖——首包预算与 0 依赖是硬约束。
- * 图形就是产品本身：左「＋」是计划，右「✓」是做掉，中间那条浅色竖线是「对得上没」。
+ * 从同一组芽叶路径生成 SVG 和 192 / 512 / 180 主屏图标。
+ * 四边铺满松绿色，留出 Android 与 PWA 蒙版裁切的空间。
  */
 import { deflateSync } from 'node:zlib';
-import { writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const OUT = join(dirname(fileURLToPath(import.meta.url)), '..', 'public');
-const PAPER = [0xFA, 0xF9, 0xF7];
-const PLAN = [0x2F, 0x6F, 0xEB];
-const DONE = [0x4F, 0x8A, 0x5B];
-const DIV = [0xD8, 0xD3, 0xCA];
+const BACKGROUND = '#245949';
+const SPROUT = '#ECF5EE';
+const DESIGN_SIZE = 36;
+const STROKE = 2;
+const PADDING = (DESIGN_SIZE - 24) / 2;
+const paths = [
+  { start: [7, 20], line: [17, 20] },
+  { start: [10, 20], curves: [[15.5, 17.5, 10.8, 13.6, 13, 10]] },
+  { start: [9.5, 9.4], curves: [
+    [10.6, 10.2, 11.3, 11.6, 11.8, 13.1],
+    [9.8, 13.5, 8.3, 13.5, 7, 12.8],
+    [5.8, 12.2, 4.7, 10.9, 4, 8.6],
+    [6.8, 8.1, 8.4, 8.6, 9.5, 9.4],
+  ] },
+  { start: [14.1, 6], curves: [
+    [13.3, 7.1, 13, 8.5, 13, 10],
+    [14.9, 9.9, 16.3, 9.4, 17.3, 8.6],
+    [18.3, 7.6, 18.9, 6.3, 19, 4],
+    [16.3, 4.1, 15, 5, 14.1, 6],
+  ] },
+];
+const rgb = hex => hex.slice(1).match(/../g).map(pair => parseInt(pair, 16));
+const background = rgb(BACKGROUND);
+const sprout = rgb(SPROUT);
+
+function rasterSegments() {
+  return paths.flatMap(({ start, line, curves }) => {
+    if (line) return [[start, line]];
+    let prev = start;
+    const segments = [];
+    for (const [x1, y1, x2, y2, x3, y3] of curves) {
+      const [x0, y0] = prev;
+      for (let step = 1; step <= 16; step += 1) {
+        const t = step / 16, u = 1 - t;
+        const point = [
+          u ** 3 * x0 + 3 * u ** 2 * t * x1 + 3 * u * t ** 2 * x2 + t ** 3 * x3,
+          u ** 3 * y0 + 3 * u ** 2 * t * y1 + 3 * u * t ** 2 * y2 + t ** 3 * y3,
+        ];
+        segments.push([prev, point]);
+        prev = point;
+      }
+    }
+    return segments;
+  }).map(([a, b]) => {
+    const dx = b[0] - a[0], dy = b[1] - a[1];
+    return { a, dx, dy, lengthSq: dx * dx + dy * dy };
+  });
+}
+const segments = rasterSegments();
+
+function inSprout(x, y) {
+  if (x < 3 || x > 20 || y < 3 || y > 21) return false;
+  for (const { a: [ax, ay], dx, dy, lengthSq } of segments) {
+    const t = Math.min(1, Math.max(0, ((x - ax) * dx + (y - ay) * dy) / lengthSq));
+    if ((x - ax - t * dx) ** 2 + (y - ay - t * dy) ** 2 <= (STROKE / 2) ** 2) return true;
+  }
+  return false;
+}
 
 const crcTable = (() => {
   const t = new Int32Array(256);
@@ -37,18 +90,25 @@ const chunk = (type, data) => {
   return Buffer.concat([len, body, crc]);
 };
 
-function png(size) {
+function png(size, cornerRadius = 0) {
   const raw = Buffer.alloc(size * (size * 4 + 1));
+  const scale = DESIGN_SIZE / size;
+  const corner = size * cornerRadius;
   let o = 0;
   for (let y = 0; y < size; y += 1) {
     raw[o++] = 0;                                     // filter: none
     for (let x = 0; x < size; x += 1) {
-      const u = x / size, v = y / size;
-      let c = PAPER;
-      if (Math.abs(u - 0.5) < 0.008 && v > 0.2 && v < 0.8) c = DIV;
-      if (inPlus(u, v)) c = PLAN;
-      if (inCheck(u, v)) c = DONE;
-      raw[o++] = c[0]; raw[o++] = c[1]; raw[o++] = c[2]; raw[o++] = 255;
+      let coverage = 0;
+      let alpha = 0;
+      for (const sx of [.25, .75]) for (const sy of [.25, .75]) {
+        const dx = Math.max(0, corner - x - sx, x + sx - (size - corner));
+        const dy = Math.max(0, corner - y - sy, y + sy - (size - corner));
+        if (dx * dx + dy * dy > corner * corner) continue;
+        alpha += .25;
+        if (inSprout((x + sx) * scale - PADDING, (y + sy) * scale - PADDING)) coverage += .25;
+      }
+      for (let c = 0; c < 3; c += 1) raw[o++] = Math.round(background[c] + coverage * (sprout[c] - background[c]));
+      raw[o++] = Math.round(255 * alpha);
     }
   }
   const ihdr = Buffer.alloc(13);
@@ -61,17 +121,18 @@ function png(size) {
   ]);
 }
 
-const inRect = (u, v, cx, cy, w, h) => Math.abs(u - cx) <= w / 2 && Math.abs(v - cy) <= h / 2;
-const inPlus = (u, v) => inRect(u, v, 0.30, 0.50, 0.34, 0.095) || inRect(u, v, 0.30, 0.50, 0.095, 0.34);
-
-const seg = (u, v, a, b, t) => distSeg(u, v, a, b) <= t;
-const inCheck = (u, v) => seg(u, v, [0.56, 0.55], [0.66, 0.65], 0.055) || seg(u, v, [0.66, 0.65], [0.81, 0.38], 0.055);
-
-function distSeg(px, py, [ax, ay], [bx, by]) {
-  const dx = bx - ax, dy = by - ay;
-  const t = Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / (dx * dx + dy * dy || 1)));
-  return Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
-}
+const svgPaths = paths.map(({ start, line, curves }) => {
+  const commands = line ? 'L' + line.join(' ') : curves.map(curve => 'C' + curve.join(' ')).join(' ');
+  return `    <path d="M${start.join(' ')} ${commands}"/>`;
+});
+const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${DESIGN_SIZE}" height="${DESIGN_SIZE}" viewBox="0 0 ${DESIGN_SIZE} ${DESIGN_SIZE}">
+  <rect width="${DESIGN_SIZE}" height="${DESIGN_SIZE}" fill="${BACKGROUND}"/>
+  <g transform="translate(${PADDING} ${PADDING})" fill="none" stroke="${SPROUT}" stroke-width="${STROKE}" stroke-linecap="round" stroke-linejoin="round">
+${svgPaths.join('\n')}
+  </g>
+</svg>
+`;
+writeFileSync(join(OUT, 'icon.svg'), svg);
 
 const targets = [['icon-192.png', 192], ['icon-512.png', 512], ['apple-touch-icon.png', 180]];
 for (const [name, size] of targets) {
@@ -79,4 +140,39 @@ for (const [name, size] of targets) {
   writeFileSync(join(OUT, name), buf);
   const sig = buf.readUInt32BE(16) === size ? '尺寸头 OK' : '尺寸头错';
   console.log(name, size + 'x' + size, buf.length.toLocaleString() + ' 字节', sig);
+}
+
+// 可选参数为 Android 工程的 app/src/main/res，生成传统、圆形和自适应图标。
+if (process.argv[2]) {
+  const res = resolve(process.argv[2]);
+  if (!existsSync(join(res, 'values', 'styles.xml'))) throw new Error('需指定 Android 工程的 app/src/main/res 目录');
+  const vectorPaths = svgPaths.map(path => path.replace('<path d=', '<path android:pathData=')
+    .replace('/>', ` android:strokeColor="${SPROUT}" android:strokeWidth="${STROKE}" android:strokeLineCap="round" android:strokeLineJoin="round"/>`));
+  writeFileSync(join(res, 'drawable', 'daydiff_launcher_mark.xml'), `<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp" android:viewportWidth="${DESIGN_SIZE}" android:viewportHeight="${DESIGN_SIZE}">
+  <group android:translateX="${PADDING}" android:translateY="${PADDING}">
+${vectorPaths.join('\n')}
+  </group>
+</vector>
+`);
+  writeFileSync(join(res, 'values', 'ic_launcher_background.xml'),
+    `<resources><color name="ic_launcher_background">${BACKGROUND}</color></resources>\n`);
+  for (const api of [26, 33]) {
+    const dir = join(res, 'mipmap-anydpi-v' + api);
+    mkdirSync(dir, { recursive: true });
+    const adaptive = `<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+  <background android:drawable="@color/ic_launcher_background"/>
+  <foreground android:drawable="@drawable/daydiff_launcher_mark"/>${api >= 33 ? '\n  <monochrome android:drawable="@drawable/daydiff_launcher_mark"/>' : ''}
+</adaptive-icon>
+`;
+    for (const name of ['ic_launcher', 'ic_launcher_round']) writeFileSync(join(dir, name + '.xml'), adaptive);
+  }
+  const densities = { ldpi: 36, mdpi: 48, hdpi: 72, xhdpi: 96, xxhdpi: 144, xxxhdpi: 192 };
+  for (const [density, size] of Object.entries(densities)) {
+    const dir = join(res, 'mipmap-' + density);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'ic_launcher.png'), png(size, .21));
+    writeFileSync(join(dir, 'ic_launcher_round.png'), png(size, .5));
+  }
+  console.log('Android launcher icons', res);
 }

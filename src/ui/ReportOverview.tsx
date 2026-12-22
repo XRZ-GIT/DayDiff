@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { ArrowRight, Flame, Lightbulb, Trophy } from 'lucide-react';
+import { ArrowRight } from 'lucide-react';
 import { addDays } from '../core/date';
 import { normalize } from '../core/normalize';
 import type { Scope } from '../types';
@@ -30,54 +30,53 @@ export function reviewLink(choice: ReviewChoice, date: string, book: string, boo
   return { href, label: '排到 ' + date.slice(5).replace('-', '/') };
 }
 
-export function ReportOverview({ book, bookSettled, settled, days, goal, unknownCount, risks, next, nextDate,
+export function ReportOverview({ coverage, achievement, book, bookSettled, settled, days, goal, unknownCount, risks, next, nextDate,
   nextWeek, needsUpdate, onProgress, onUnknown, onRisks, onRiskEvidence, onEvidence }: {
+  coverage: { pending: number; recorded: number; blank: number; archived: number; states: Map<string, string> }; achievement?: string;
   book: string; bookSettled: boolean; settled: number; days: number; goal?: ReportGoal; unknownCount: number;
   risks: readonly ReportRisk[]; next?: ReviewChoice; nextDate: string; nextWeek: boolean; needsUpdate: boolean;
   onProgress: () => void; onUnknown: () => void; onRisks: () => void; onRiskEvidence: () => void; onEvidence: () => void;
 }) {
   const top = risks[0];
   const risk = top && <div className="report-focus-card report-focus-card--warning">
-    <h2><Flame size={14} aria-hidden="true" /> {top.due ? '优先处理' : '什么卡住了'}</h2>
+    <h2><span className="chip chip-sm report-focus-tag">{top.due ? '优先处理' : '什么卡住了'}</span></h2>
     <p className="report-focus-title report-brief" title={top.title}>{top.title}</p>
     <p className="meta report-brief">{riskReason(top, book)}</p>
     <div className="row wrap gap8 report-focus-actions">
       <a className="btn btn--sm btn--primary" href={riskLink(top, book, bookSettled)} aria-label={'处理「' + top.title + '」'}>处理事项</a>
-      {risks.length > 1 ? <button className="btn btn--sm btn--quiet" type="button" onClick={onRisks}>另有 {risks.length - 1} 件</button>
-        : top.rows.length > 0 && <button className="btn btn--sm btn--quiet" type="button" onClick={onRiskEvidence}>查看依据</button>}
+      {risks.length > 1 ? <button className="btn btn--sm btn--text" type="button" onClick={onRisks}>另有 {risks.length - 1} 件</button>
+        : top.rows.length > 0 && <button className="btn btn--sm btn--text" type="button" onClick={onRiskEvidence}>查看依据</button>}
     </div>
   </div>;
   const action = next && reviewLink(next, nextDate, book, bookSettled, risks);
-  const segments = days > 8 ? 1 : days;
-  const filled = days > 0 ? Math.min(settled, days) / days * segments : 0;
+  const filled = days > 0 ? Math.min(settled, days) / days * 100 : 0;
   return <section className="report-overview" aria-label="报告概览">
     {top?.due && risk}
     <div className="report-focus-card report-focus-card--progress">
       <div className="report-focus-heading">
-        <h2><Trophy size={14} aria-hidden="true" /> 做成了什么</h2>
+        <h2>做成了什么</h2>
         {goal && <button className="report-goal-count num" type="button" onClick={onProgress}
           aria-label={'查看' + goal.title + '做成的 ' + goal.done + ' 件事'}>
           做成 {goal.done} 件 <ArrowRight size={14} aria-hidden="true" />
         </button>}
       </div>
-      <p className="report-focus-title">{goal?.title ?? (needsUpdate ? '报告有新记录待更新' : settled ? '本期暂无已结账的成果' : '结账后可看到做成的事项')}</p>
-      {segments > 0 && <div className="report-coverage-bar" aria-hidden="true">
-        {Array.from({ length: segments }, (_, index) => <span key={index}>
-          <i style={{ inlineSize: Math.max(0, Math.min(1, filled - index)) * 100 + '%' }} />
-        </span>)}
+      <p className="report-focus-title">{goal?.title ?? achievement ?? (needsUpdate ? '报告有新记录待更新' : settled ? '本期暂无已结账的成果' : '结账后可看到做成的事项')}</p>
+      {days > 0 && <div className="report-coverage-bar" aria-hidden="true">
+        <span><i style={{ inlineSize: filled + '%' }} /></span>
       </div>}
       <div className="row wrap gap8 report-coverage">
-        <span className="meta num">已结账 {settled}/{days} 天</span>
+        <span className="meta num">{days === 1 ? [...coverage.states.values()][0] :
+          <>有记录 {coverage.recorded} 天 · 已结账 {settled}/{days} 天 · 未记录 {coverage.blank} 天{coverage.pending > 0 && ' · 待结账 ' + coverage.pending + ' 天'}{coverage.archived > 0 && ' · 已归档 ' + coverage.archived + ' 天'}</>}</span>
         {unknownCount > 0 && <button className="report-text-button meta" type="button" onClick={onUnknown}>另有 {unknownCount} 件待确认</button>}
       </div>
     </div>
     {!top?.due && risk}
     {next && action && <div className="report-focus-card report-focus-card--next">
-      <h2><Lightbulb size={15} aria-hidden="true" /> {nextWeek && !next.existing ? '下周改一件事' : '下一步'}</h2>
+      <h2>{nextWeek && !next.existing ? '下周改一件事' : '下一步'}</h2>
       <p className="report-focus-title report-brief" title={next.actionText}>{next.actionText}</p>
       <div className="row wrap gap8 report-focus-actions">
         <a className="btn btn--sm btn--primary" href={action.href}>{action.label}</a>
-        <button className="btn btn--quiet btn--sm" type="button" onClick={onEvidence}>查看依据</button>
+        <button className="btn btn--text btn--sm" type="button" onClick={onEvidence}>查看依据</button>
       </div>
     </div>}
   </section>;

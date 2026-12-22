@@ -18,6 +18,8 @@ export const STORES: Record<string, StoreDef> = {
     keyPath: 'id',
     indexes: [['by_state_due', ['state', 'due_date']], ['by_aspect', ['aspect', 'state']], ['by_parent', 'parent_id']],
   },
+  long_constraint: { keyPath: 'id', indexes: [] },
+  constraint_event: { keyPath: 'id', indexes: [['by_constraint_at', ['constraint_id', 'occurred_at']], ['by_date', 'date']] },
   plan_slot: {
     keyPath: 'id',
     indexes: [['by_date', 'date'], ['by_task', 'task_id'], ['uq', 'uq_key', true]],
