@@ -13,7 +13,7 @@ import { listDetectors, setDetectorEnabled, silentFor, wakeDetector } from '../d
 import { REMINDER_RULES } from '../core/reminder';
 import { backupFilename, buildCsv, buildFeedIcs, buildSnapshot, parseSnapshot, readRecoverySnapshot, restoreSnapshot, type Snapshot } from '../db/portable';
 import { addDays } from '../core/date';
-import { todayLedger } from '../db/day';
+import { primeCutHour, todayLedger } from '../db/day';
 import { retireTemplate } from '../db/routine';
 
 import { TEMPLATES } from '../core/templates';
@@ -116,7 +116,7 @@ function MustNotifySettings() {
         {enabled ? '关闭定时通知' : '开启定时通知'}
       </button>
     </div>
-    <p className="meta">默认提前 15 分钟。未定时间的事在 16:30 合并提醒，点通知可打开事项或延后 30 分钟。</p>
+    <p className="meta">默认提前 15 分钟，未定时间的事在 16:30 合并提醒。错过默认提醒时间时，尚未开始的必做事项会尽快补提醒。点通知可打开事项或延后 30 分钟。</p>
     {enabled && <div className="form-row">
       <span className="meta">{exact ? '已允许精准提醒' : exact === false ? '普通提醒可能延迟' : '暂未确认精准提醒权限'}</span>
       {exact === false && <button type="button" className="btn btn--sm" onClick={async () => {
@@ -170,7 +170,10 @@ export function SettingsPage() {
     setRestoring(true);
     setRestoreError('');
     try {
-      await runAction(() => restoreSnapshot(restore.snapshot, undefined, true));
+      await runAction(async () => {
+        await restoreSnapshot(restore.snapshot, undefined, true);
+        await primeCutHour();
+      });
       setRestore(null);
       toast('已恢复账本，恢复前的数据已保留');
     } catch {
@@ -185,7 +188,10 @@ export function SettingsPage() {
     setResetting(true);
     setResetError('');
     try {
-      await runAction(resetToExamples);
+      await runAction(async () => {
+        await resetToExamples();
+        await primeCutHour();
+      });
       setConfirmWipe(false);
       toast('已恢复示例，原账本可在「数据与备份」找回');
       void installKb().then(() => { resetIndexCache(); invalidate(); })
@@ -197,7 +203,10 @@ export function SettingsPage() {
     }
   }
 
-  const set = async (k: string, v: string) => { await runAction(() => settingSet(k, v)); invalidate(); };
+  const set = (k: string, v: string) => runAction(async () => {
+    await settingSet(k, v);
+    if (k === 'day_cut_hour') await primeCutHour();
+  });
   const sub = new URLSearchParams(window.location.hash.split('?')[1] ?? '').get('s') ?? '';
   const g = GROUPS.find(x => x.key === sub);
 
@@ -414,6 +423,7 @@ function Switch({ on, onToggle }: { on: boolean; onToggle: () => void }) {
 
 function NumRow({ label, value, min, max, step = 1, onSet }: { label: string; value: string; min: number; max: number; step?: number; onSet: (v: string) => void | Promise<void> }) {
   const [v, setV] = useState(value);
+  useEffect(() => setV(value), [value]);
   return (
     <div className="form-row">
       <span>{label}</span>

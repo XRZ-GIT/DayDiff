@@ -2,7 +2,7 @@
 
 DayDiff 是一个计划与实录对账本。早上看看今天该做什么，晚上对一对实际做到了哪一步。账本存在本机，打开就能用。
 
-**[下载 Android APK](https://github.com/XRZ-GIT/DayDiff/releases/download/v0.2.5/DayDiff-v0.2.5.apk)** · [运行 Web 版](#运行-web-版) · [查看更新](https://github.com/XRZ-GIT/DayDiff/releases/latest)
+**[下载 Android APK](https://github.com/XRZ-GIT/DayDiff/releases/download/v0.2.6/DayDiff-v0.2.6.apk)** · [运行 Web 版](#运行-web-版) · [查看更新](https://github.com/XRZ-GIT/DayDiff/releases/latest)
 
 ## 打开 DayDiff 看看
 

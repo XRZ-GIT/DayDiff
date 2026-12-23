@@ -50,6 +50,7 @@ export function scheduleConflict(view: DayView, startTime: string, endTime: stri
 
 export interface PlanEdit {
   start: number | null; minutes: number | null; priority: PlanPriority; remind?: string;
+  due_date?: string | null;
 }
 export function slotFields(edit: PlanEdit) {
   const { start, minutes } = edit;
@@ -80,8 +81,11 @@ export async function retime(slot: PlanSlotRow, edit: PlanEdit) {
     const duplicate = await plans.index('uq').getKey(next.uq_key);
     if (duplicate && duplicate !== slot.id) return null;
     await plans.put(next);
+    const deadline = task && edit.due_date && edit.due_date !== task.due_date
+      ? { id: task.id, before: task.due_date, after: edit.due_date } : null;
+    if (deadline && task) await tx.objectStore('task').put({ ...task, due_date: deadline.after, updated_at: stamp });
     await markReportsChanged(tx, before.date);
-    return { before, next };
+    return { before, next, deadline };
   });
   if (!result) return null;
   return { slot: result.next, revert: () => transact([...stores], 'readwrite', async tx => {
@@ -93,6 +97,13 @@ export async function retime(slot: PlanSlotRow, edit: PlanEdit) {
     const duplicate = await plans.index('uq').getKey(result.before.uq_key);
     if (duplicate && duplicate !== slot.id) return;
     await plans.put(result.before);
+    if (result.deadline) {
+      const tasks = tx.objectStore('task');
+      const task = await tasks.get(result.deadline.id);
+      if (task?.due_date === result.deadline.after) {
+        await tasks.put({ ...task, due_date: result.deadline.before, updated_at: new Date().toISOString() });
+      }
+    }
     await markReportsChanged(tx, slot.date);
   }) };
 }

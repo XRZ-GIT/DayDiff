@@ -23,7 +23,7 @@ export async function buildCsv(from: string, to: string): Promise<string> {
   const [logs, slots, tasks, reports, constraints] = await Promise.all([
     all('log_entry'), all('plan_slot'), all('task'), all('diff_report'), constraintRange(from, to),
   ]);
-  const name = new Map(tasks.map(t => [t.id, t.title]));
+  const taskById = new Map(tasks.map(t => [t.id, t]));
   const q = (v: unknown): string => '"' + String(v ?? '').replace(/"/g, '""') + '"';
   const line = (xs: unknown[]): string => xs.map(q).join(',');
   const out: string[] = [];
@@ -32,13 +32,16 @@ export async function buildCsv(from: string, to: string): Promise<string> {
   out.push(line(['date', 'start_time', 'end_time', 'minutes', 'task', 'kind', 'source', 'note']));
   logs.filter(l => l.date >= from && l.date <= to)
     .sort((a, b) => a.date.localeCompare(b.date) || (a.start_time ?? '').localeCompare(b.start_time ?? ''))
-    .forEach(l => out.push(line([l.date, l.start_time, l.end_time, l.minutes, name.get(l.task_id ?? '') ?? '', l.kind, l.source, l.note])));
+    .forEach(l => out.push(line([l.date, l.start_time, l.end_time, l.minutes, taskById.get(l.task_id ?? '')?.title ?? '', l.kind, l.source, l.note])));
 
   out.push('', '# plan_slot');
   out.push(line(['date', 'start_time', 'end_time', 'minutes', 'task', 'planned_mode', 'source', 'shift_count']));
   slots.filter(s => s.date >= from && s.date <= to)
     .sort((a, b) => a.date.localeCompare(b.date) || (a.start_time ?? '99').localeCompare(b.start_time ?? '99'))
-    .forEach(s => out.push(line([s.date, s.start_time, s.end_time, s.minutes, name.get(s.task_id ?? '') ?? '', s.planned_mode, s.source, (s as { shift_count?: number }).shift_count ?? ''])));
+    .forEach(s => {
+      const task = taskById.get(s.task_id ?? '');
+      out.push(line([s.date, s.start_time, s.end_time, s.minutes, task?.title, s.planned_mode, s.source, task?.shift_count]));
+    });
 
   out.push('', '# diff_report');
   out.push(line(['date', 'planned_min', 'actual_min', 'done_min', 'unknown_min', 'unplanned_min', 'confirmed_at']));

@@ -10,14 +10,23 @@ interface Rollover {
 
 const eligible = (item: DiffItem) => !item.shifted_to && (item.bucket === 'missed' || item.bucket === 'partial');
 
+async function runningSlot(tx: IDBPTransaction<DayDiffDB, StoreName[], 'readwrite'>) {
+  const raw = (await tx.objectStore('setting').get('timer_active'))?.value;
+  if (!raw) return null;
+  try { return JSON.parse(raw)?.slot_id; }
+  catch { return null; }
+}
+
 export async function removeResolvedRollovers(tx: IDBPTransaction<DayDiffDB, StoreName[], 'readwrite'>,
   date: string, to: string, items: DiffItem[]): Promise<Set<string>> {
   const removed = new Set<string>();
   if ((await tx.objectStore('diff_report').get(to))?.confirmed_at) return removed;
+  const running = await runningSlot(tx);
   const slots = tx.objectStore('plan_slot');
   const [sources, targets] = await Promise.all([slots.index('by_date').getAll(date), slots.index('by_date').getAll(to)]);
   const byId = new Map(items.map(item => [item.plan_slot_id, item.bucket]));
   for (const target of targets) {
+    if (target.id === running) continue;
     const origin = sources.find(slot => slot.id === target.shifted_from_id && slot.shifted_after_close && slot.shifted_to_date === to);
     if (!origin || !target.task_id || target.shifted_to_date || target.updated_at !== target.created_at ||
       target.planned_mode !== 'list' || target.start_time || target.end_time || target.minutes !== origin.minutes ||
@@ -87,12 +96,14 @@ export async function writeRollover(tx: IDBPTransaction<DayDiffDB, StoreName[], 
 
 /** 已被编辑、有实录或已结账的目标格由用户继续处理。 */
 export async function undoRollover(sourceDate: string, moves: Rollover[]): Promise<boolean> {
-  return transact(['plan_slot', 'task', 'diff_report', 'outcome', 'log_entry'], 'readwrite', async tx => {
+  return transact(['plan_slot', 'task', 'diff_report', 'outcome', 'log_entry', 'setting'], 'readwrite', async tx => {
+    const running = await runningSlot(tx);
     const slots = tx.objectStore('plan_slot');
     const reports = tx.objectStore('diff_report');
     const tasks = tx.objectStore('task');
     let restored = false;
     for (const { sources, target } of moves) {
+      if (target.id === running) continue;
       if ((await reports.get(target.date))?.confirmed_at || await tx.objectStore('outcome').get(target.id) ||
         JSON.stringify(await slots.get(target.id)) !== JSON.stringify(target)) continue;
       const logs = await tx.objectStore('log_entry').index('by_task').getAll(target.task_id!);

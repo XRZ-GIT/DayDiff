@@ -53,6 +53,19 @@ export default function TasksPage() {
   const [f,setF] = useState(params.get('filter') ?? filters[0]);
   const [limit,setLimit] = useState(40);
   const [draft,setDraft] = useState('');
+  useEffect(() => {
+    const applyFilter = () => {
+      const route = routeQuery(window.location.hash);
+      if (!route.has('filter') && !route.has('q')) return;
+      setQ(route.get('q') ?? '');
+      setF(route.get('filter') ?? filters[0]);
+      setLimit(40);
+      window.scrollTo(0, 0);
+    };
+    applyFilter();
+    window.addEventListener('daydiff:tasks-filter', applyFilter);
+    return () => window.removeEventListener('daydiff:tasks-filter', applyFilter);
+  }, [hash]);
   useEffect(() => { window.scrollTo(0,0); },[id]);
   const query = q.trim().toLowerCase();
   const shown = rows.filter(r => query ? [r.t.title,r.parent,r.group,r.t.notes,r.t.due_date,summary(r),
@@ -183,7 +196,7 @@ function Detail({r,rows,book,wall,params}:DetailProps) {
         <input className="input" placeholder="添加一个可单独安排的步骤" value={step} onChange={e=>setStep(e.target.value)}/><button className="btn" disabled={!step.trim()}>添加</button>
       </form>}
     </details>}
-    {!ended && <Options key={t.updated_at} r={r} wall={wall} change={change}/>}
+    {!ended && <Options key={t.id} r={r} wall={wall} change={change}/>}
     <details className="card"><summary>历史 · {history.length} 条</summary>
       {history.map((x,i)=><p className="manager-line" key={i}><span className="meta">{x.date}　</span>{x.text}</p>)}
       {!history.length && <p className="meta">暂无排期或实录</p>}
@@ -205,6 +218,18 @@ function Options({r,wall,change}:{r:FileRow;wall:string;change:(text:string,c:Ta
   const [type,setType] = useState<TaskCycle['type']|''>(t.cycle?.type ?? '');
   const [value,setValue] = useState(String(t.cycle?.value ?? 1));
   const [group,setGroup] = useState(r.group === '\0' ? '' : r.group ?? '');
+  // 只同步实际变化的持久化字段，保存其他分组或记录进展时保留未提交的输入。
+  useEffect(() => setNotes(t.notes ?? ''), [t.notes]);
+  useEffect(() => setGroup(r.group === '\0' ? '' : r.group ?? ''), [r.group]);
+  useEffect(() => setDue(t.due_date ?? ''), [t.due_date]);
+  const alertKey = JSON.stringify(t.alerts ?? []);
+  useEffect(() => { setAlerts(t.alerts ?? []); setCustom(''); }, [alertKey]);
+  useEffect(() => setTotal(String(t.target?.total ?? '')), [t.target?.total]);
+  useEffect(() => setUnit(t.target?.unit ?? ''), [t.target?.unit]);
+  useEffect(() => {
+    setType(t.cycle?.type ?? '');
+    setValue(String(t.cycle?.value ?? 1));
+  }, [t.cycle?.type, t.cycle?.value]);
   const cycle = type ? {type,value:Number(value),start:t.cycle?.type === type ? t.cycle.start : wall} : undefined;
   return <>
     <details className="card"><summary>名称、备注与归组</summary><div className="stack">

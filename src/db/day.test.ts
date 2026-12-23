@@ -585,8 +585,11 @@ describe('今日页的写入：每笔都留得下回去的路', () => {
     expect(await get('plan_slot', slot.id)).toMatchObject({ start_time: '23:30', end_time: '00:00', minutes: 30 });
     expect((await dayView(date, date)).blocks.find(row => row.id === slot.id)?.planned_min).toBe(30);
     expect((await previewDay(date)).items.find(row => row.plan_slot_id === slot.id)?.planned_min).toBe(30);
-    await stepSlot(slot.id, -15);
+    const undoStep = await stepSlot(slot.id, -15);
     expect(await get('plan_slot', slot.id)).toMatchObject({ start_time: '23:15', end_time: '23:45' });
+    await undo();
+    expect(await get('plan_slot', slot.id)).toMatchObject({ start_time: '23:15', end_time: '23:45' });
+    await undoStep!();
     await undo();
     expect(await get('plan_slot', slot.id)).toMatchObject({ minutes: 15, planned_mode: 'list' });
   });

@@ -512,7 +512,7 @@ export async function purgeSlot(id: string): Promise<{ slot: PlanSlotRow; revert
 
 async function updateSlot(id: string, fields: (slot: PlanSlotRow, cut: number) => Partial<PlanSlotRow> | null) {
   const stores = ['plan_slot', 'setting', 'diff_report'] as const;
-  const before = await transact([...stores], 'readwrite', async tx => {
+  const change = await transact([...stores], 'readwrite', async tx => {
     const settings = tx.objectStore('setting');
     if (parseTimer((await settings.get(TIMER_KEY))?.value)?.slot_id === id) return null;
     const plans = tx.objectStore('plan_slot');
@@ -526,9 +526,10 @@ async function updateSlot(id: string, fields: (slot: PlanSlotRow, cut: number) =
     if (same && same !== id) return null;
     await plans.put(next);
     await markReportsChanged(tx, current.date);
-    return current;
+    return { before: current, next };
   });
-  if (!before) return null;
+  if (!change) return null;
+  const { before, next } = change;
   return () => transact([...stores], 'readwrite', async tx => {
     if (parseTimer((await tx.objectStore('setting').get(TIMER_KEY))?.value)?.slot_id === id) return;
     const plans = tx.objectStore('plan_slot');
@@ -536,7 +537,14 @@ async function updateSlot(id: string, fields: (slot: PlanSlotRow, cut: number) =
     if (!current || current.shifted_to_date || (await tx.objectStore('diff_report').get(before.date))?.confirmed_at) return;
     const same = await plans.index('uq').getKey(before.uq_key);
     if (same && same !== id) return;
-    await plans.put(before);
+    // 仅撤销本次时间调整，保留之后独立设置的优先级、提醒和相关版本。
+    if (current.updated_at !== next.updated_at || current.uq_key !== next.uq_key ||
+        current.end_time !== next.end_time || current.minutes !== next.minutes ||
+        current.planned_mode !== next.planned_mode) return;
+    const restored = { ...before, priority: current.priority, remind_at: current.remind_at,
+      reminder_revision: current.reminder_revision === next.reminder_revision
+        ? before.reminder_revision : current.reminder_revision };
+    await plans.put(restored);
     await markReportsChanged(tx, before.date);
   });
 }

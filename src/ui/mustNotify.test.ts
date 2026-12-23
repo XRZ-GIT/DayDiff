@@ -85,6 +85,36 @@ it('跟进与截止共用一次通知，打开详情，完成取消，撤销恢�
   expect(bridge.pending.size).toBe(0);
 });
 
+it('临近开始与合并时刻后新增的计划只补提醒一次，并尊重手选提醒时间', async () => {
+  await clearAll();
+  await installKb(true, kbJson());
+  const cache = new Map<string, string>();
+  vi.stubGlobal('localStorage', { getItem: (k: string) => cache.get(k) ?? null, setItem: (k: string, v: string) => cache.set(k,v) });
+  vi.useFakeTimers({ toFake: ['Date'] });
+  const day = '2026-12-03';
+  const at = (time: string) => new Date(day + 'T' + time);
+  vi.setSystemTime(at('14:00'));
+  await settingSet(MUST_NOTIFY_SETTING, '1');
+  const timed = (await planNewTask({ title: '临时会议' }, day, { priority: 'must', start_time: '14:10' })).slot!;
+  const manual = (await planNewTask({ title: '自选时刻' }, day, { priority: 'must', start_time: '14:12', remind_at: '14:08' })).slot!;
+  const loose = (await planNewTask({ title: '整理' }, day, { priority: 'must' })).slot!;
+  const first = await syncMustNotifications();
+  expect(first.bySlot.get(timed.id)).toBe(at('14:00:05').getTime());
+  expect(first.bySlot.get(manual.id)).toBe(at('14:08').getTime());
+  expect(first.bySlot.get(loose.id)).toBe(at('16:30').getTime());
+  vi.setSystemTime(at('14:00:02'));
+  expect((await syncMustNotifications()).bySlot.get(timed.id)).toBe(first.bySlot.get(timed.id));
+  bridge.pending.clear();
+  vi.setSystemTime(at('17:00'));
+  const extra = (await planNewTask({ title: '补寄文件' }, day, { priority: 'must' })).slot!;
+  expect([...(await syncMustNotifications()).bySlot]).toEqual([[extra.id, at('17:00:05').getTime()]]);
+  expect([...bridge.pending.values()][0].extra.ids).toEqual([extra.id]);
+  bridge.pending.clear();
+  vi.setSystemTime(at('17:01'));
+  await syncMustNotifications();
+  expect(bridge.pending.size).toBe(0);
+});
+
 it('默认提前 15 分钟，未定时间合在 16:30，凌晨按账本日期换到次日', async () => {
   await clearAll();
   await installKb(true, kbJson());

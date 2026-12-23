@@ -2,7 +2,7 @@
  * 刷新总线：IndexedDB 写完没人通知页面，所以由写入方喊一声（本地优先，无服务端推送）。
  * 取数一律走 useLive——漏喊一次就是一次「按了没反应」，比慢更糟。
  */
-import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 
 let ver = 0;
 const subs = new Set<() => void>();
@@ -28,6 +28,9 @@ export interface Live<T> { data: T; ready: boolean; error: Error | null }
 /** deps 变了重取；任何一次 invalidate 也重取。取数失败要把原因亮出来，不能让人对着一副永远转不完的骨架 */
 export function useLive<T>(load: () => Promise<T>, deps: readonly unknown[], fallback: T): Live<T> {
   const version = useLiveVersion();
+  // 同一查询等待 IndexedDB 时保持引用稳定。否则 [] / new Map() 作为下游
+  // 查询依赖会在每次渲染时触发新查询，连续的微任务可能阻塞数据库回调和触摸事件。
+  const loading = useMemo<Live<T>>(() => ({ data: fallback, ready: false, error: null }), deps);
   const [state, setState] = useState<(Live<T> & { deps: readonly unknown[] }) | null>(null);
   useEffect(() => {
     let on = true;
@@ -45,7 +48,7 @@ export function useLive<T>(load: () => Promise<T>, deps: readonly unknown[], fal
   }, [...deps, version]);
   return state && deps.length === state.deps.length && deps.every((d, i) => Object.is(d, state.deps[i]))
     ? state
-    : { data: fallback, ready: false, error: null };
+    : loading;
 }
 
 /** 写完就刷：动作函数一律走这里，别在按钮里手写 invalidate */
@@ -77,16 +80,13 @@ export function useMinuteClock(): Date {
  * `read` 由调用方给（避开 ui→db 的环），30 秒一次足够——它要纠正的是一句「明天」，不是分钟。
  */
 export function useDayBook(read: () => string): string {
-  const [book, setBook] = useState(read);
-  const last = useRef(book);
+  // 启动时会异步读出用户的日切设置。在首屏就绪的那次渲染立即采用新值，
+  // 避免等到第一次轮询或回到前台才换日、卸载已经打开的录入表单。
+  useLiveVersion();
+  const book = read();
   useEffect(() => {
     const refresh = () => {
-      if (document.visibilityState === 'hidden') return;
-      const b = read();
-      if (b === last.current) return;
-      last.current = b;
-      setBook(b);
-      invalidate();
+      if (document.visibilityState !== 'hidden' && read() !== book) invalidate();
     };
     const t = window.setInterval(refresh, 30_000);
     window.addEventListener('focus', refresh);
@@ -96,7 +96,7 @@ export function useDayBook(read: () => string): string {
       window.removeEventListener('focus', refresh);
       document.removeEventListener('visibilitychange', refresh);
     };
-  }, [read]);
+  }, [read, book]);
   return book;
 }
 

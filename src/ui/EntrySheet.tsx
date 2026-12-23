@@ -84,7 +84,11 @@ export function EntrySheet({ initial, view, onClose, onAxis, onPreview, onSaved,
     ?? (timer ? blocks?.plans.find(b => b.task_id === taskId)?.slot : undefined) : undefined);
   const priority = importance ?? source?.priority ?? 'normal';
   const remind = alarm ?? source?.remind_at;
-  const {data:advice} = useLive(()=>mode==='plan' && tasks.length ? adviceData(tasks,book) : Promise.resolve(null),[tasks,book,mode],null);
+  const adviceTasks = mode === 'plan' && tasks.length > 0 ? tasks : null;
+  const { data: advice } = useLive(
+    () => adviceTasks ? adviceData(adviceTasks, book) : Promise.resolve(null),
+    [adviceTasks, book], null,
+  );
   const identity = useMemo(()=>({title,group:advice?.names.get(normalize(title)),parent_id:tasks.find(t=>t.id===taskId)?.parent_id}),[title,taskId,advice,tasks]);
   const typical = useMemo(()=>advice && estimateFor(identity,advice.samples),[identity,advice]);
   const similar = useMemo(()=>{
@@ -131,8 +135,8 @@ export function EntrySheet({ initial, view, onClose, onAxis, onPreview, onSaved,
   const options = suggestions(occupied, conflict && start != null ? Math.max(start, base) : from, conflict ? 1380 : until, minutes || 30);
   const startedOn = start != null && start >= 1440 ? addDays(date, 1) : date;
   const future = log && quickLogTiming({ date, calendar_date: startedOn, cut_hour: cut }, start == null ? null : start % 1440, end == null || start == null ? null : start % 1440 + (minutes ?? 0)).future;
-  const crossesCut = mode === 'plan' && !!source && end != null && end > cut * 60 + 1440;
-  const invalid = managed ? busy || !text.trim() : !day || !title || busy || crossesCut || !!source && source.id === day?.timer?.slot_id || (!deadline && (log ? future || !minutes : day.settled || date < book || date > addDays(book, PLAN_AHEAD_DAYS))) ||
+  const crossesCut = mode === 'plan' && !managed && !deadline && end != null && end > cut * 60 + 1440;
+  const invalid = managed ? busy || !text.trim() : !day || !title || busy || !!source && source.id === day?.timer?.slot_id || (!deadline && (log ? future || !minutes : day.settled || date < book || date > addDays(book, PLAN_AHEAD_DAYS))) ||
     minutes != null && (minutes < 1 || minutes >= 1440 || !Number.isInteger(minutes)) || timer && !!view.timer;
   const label = managed ? later ? '放入待安排' : '保存目标' : deadline ? '记为截止事项' : timer ? '开始计时' : log ? initial.log ? '保存实录' : '记下'
     : start != null ? '排进 ' + toHM(start) : source ? '保留在随时可做' : '放入随时可做';
@@ -147,7 +151,8 @@ export function EntrySheet({ initial, view, onClose, onAxis, onPreview, onSaved,
     const draft = drafts.current[next];
     setMode(next);
     setCustom(draft?.custom ?? false);
-    setDay(draft ? draft.day : chosenDay);
+    // 实录没有排期日期控件，切换模式时只恢复该模式自己的日期。
+    setDay(draft?.day);
     if (draft) setManual(draft.manual);
     else if (mode === 'timer' && next === 'log') choose({ start: Math.max(cut * 60, clock - 30), minutes: Math.min(clock - cut * 60, 30) || null });
     else setManual(null);
@@ -175,10 +180,10 @@ export function EntrySheet({ initial, view, onClose, onAxis, onPreview, onSaved,
         await undoable('已记到 ' + date.slice(5) + ' · ' + (range ? rangeLabel(range) : formatDuration(minutes)), result.revert);
         onSaved(result.log.id, date);
       } else {
-        const edit = { start, minutes, priority, remind: remind || undefined };
+        const edit = { start, minutes, priority, remind: remind || undefined, due_date: due };
         const fields = slotFields(edit);
         const result = source ? timer ? { slot: source, revert: async () => {} } : await retime(source, edit)
-          : taskId ? await planTask(taskId, date, fields) : await planNewTask({ title }, date, fields, { due_date: due });
+          : taskId ? await planTask(taskId, date, fields, { due_date: due }) : await planNewTask({ title }, date, fields, { due_date: due });
         if (!result?.slot || !result.revert) throw new Error('计划已变化或重复，请核对时间');
         const undo = result.revert;
         if (timer) {
@@ -294,11 +299,11 @@ export function EntrySheet({ initial, view, onClose, onAxis, onPreview, onSaved,
           }}>顺延一天</button>}
           {!fixed && <button className="entry-link" onClick={() => onAdvanced(mode, { text, taskId: selected?.id, priority, remind, target: {
             title, date, minutes, start_time: start == null ? null : toHM(start), end_time: end == null ? null : toHM(end),
-            due_hint: null, due_date: parsed.due,
+            due_hint: null, due_date: due,
           } })}>{log ? '更多关联' : '批量与更多'}</button>}
         </div>
       </> : <p className="meta">从现在开始计时，停止后记入实际用时。</p>}
-      {crossesCut && <p className="meta warn-line">超出了本账本的时间范围，请调整结束时间。</p>}
+      {crossesCut && <p className="meta">跨过日切时间，按开始时间记入这本账。</p>}
       {source && source.id === day?.timer?.slot_id && <p className="meta warn-line">请先停止或取消这项计时。</p>}
       {problem && <p role="alert" className="meta warn-line">{problem}</p>}
       <p className={'meta task-title' + (future ? ' warn-line' : '')} role="status">

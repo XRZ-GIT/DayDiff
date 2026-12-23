@@ -281,7 +281,7 @@ export function TodayPage() {
       }
       if (source) {
         const result = await retime(source, { start, minutes: slot.end_time ? duration(start, parseHM(slot.end_time)) : slot.minutes,
-          priority: priority ?? source.priority ?? 'normal', remind: remind ?? source.remind_at });
+          priority: priority ?? source.priority ?? 'normal', remind: remind ?? source.remind_at, due_date: target?.due_date });
         return result ? { ok: true, ...result } as const : { ok: false, reason: 'duplicate' } as const;
       }
     }

@@ -300,9 +300,26 @@ export async function renameTask(taskId: string, title: string): Promise<{ row: 
   const cur = await get('task', taskId);
   const next = title.trim();
   if (!cur || !next || next === cur.title) return null;
-  const before = { ...cur };
-  const { row } = await scoreTask({ ...cur, title: next, text_fp: textFp(next) });
-  return { row, revert: async () => { await put('task', before); } };
+  const { row } = await scoreTask({ ...cur, title: next, text_fp: textFp(next) }, { persist: false });
+  const saved = await transact(['task'], 'readwrite', async tx => {
+    const tasks = tx.objectStore('task');
+    const latest = await tasks.get(taskId);
+    if (!latest || JSON.stringify(latest) !== JSON.stringify(cur)) return false;
+    await tasks.put(row);
+    return true;
+  });
+  if (!saved) return null;
+  return { row, revert: () => transact(['task'], 'readwrite', async tx => {
+    const tasks = tx.objectStore('task');
+    const latest = await tasks.get(taskId);
+    if (!latest || latest.title !== row.title) return;
+    // 改名只拥有名称、指纹和随名称改变的评分字段，不能回滚备注、进展或顺延。
+    const restore = <K extends keyof TaskRow>(key: K) =>
+      latest[key] === row[key] ? cur[key] : latest[key];
+    await tasks.put({ ...latest, title: cur.title, text_fp: cur.text_fp,
+      concreteness: restore('concreteness'), state: restore('state'), aspect: restore('aspect'),
+      entity: restore('entity'), verb_class: restore('verb_class'), updated_at: new Date().toISOString() });
+  }) };
 }
 
 /**

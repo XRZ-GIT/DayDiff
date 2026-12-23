@@ -546,15 +546,27 @@ export async function loopSnapshot(ledger: string) {
       if (it.plan_slot_id && !r.needs_recompute) settledBuckets.set(it.plan_slot_id, it.bucket);
     }
   }
+  // 普通事务后续已交付就不再催办旧排期。保留各日原判定，周期、目标和父任务各自计数。
+  const parents = new Set(tasks.map(t => t.parent_id));
+  const completedThrough = new Map<string, string>();
+  const stateOf = (id: string) => {
+    const rule = ruled.get(id)?.state;
+    return rule && rule !== 'unknown' ? rule : settledBuckets.get(id);
+  };
+  const completed = (state?: string) => state === 'done_inferred' || !!state && DONE_ASPECT.includes(state);
+  for (const s of past) {
+    const t = s.task_id && taskById.get(s.task_id);
+    if (!t || t.cycle || t.target || t.deadline_tracked || parents.has(t.id) || s.shifted_to_date) continue;
+    if (completed(stateOf(s.id)) &&
+        s.date > (completedThrough.get(t.id) ?? '')) completedThrough.set(t.id, s.date);
+  }
   for (const s of past) {
     const t = s.task_id ? taskById.get(s.task_id) : null;
     if (!t || t.hold || booked.has(t.id) || t.deadline_completed_on || t.state === 'done' || t.state === 'dropped' || t.state === 'someday') continue;
-    if (s.date <= (t.recovered_through ?? '')) continue;
-    const bucket = settledBuckets.get(s.id);
+    if (s.date <= (t.recovered_through ?? '') || s.date < (completedThrough.get(t.id) ?? '')) continue;
     if (s.shifted_to_date || forwarded.has(s.id)) continue;
-    const rule = ruled.get(s.id)?.state;
-    const state = rule && rule !== 'unknown' ? rule : bucket;
-    if (state === 'done_inferred' || state === 'shifted' || state === 'excluded' || state === 'dropped' || state && DONE_ASPECT.includes(state)) continue;
+    const state = stateOf(s.id);
+    if (completed(state) || state === 'shifted' || state === 'excluded' || state === 'dropped') continue;
     const status = state === 'partial' || state === 'missed' ? state : 'unsettled';
     if (status === 'unsettled' && logged.has(s.date + '|' + s.task_id)) continue;
     // 已经结账的清单项只有明确遗漏或顺延才重新出现，未定钟点本身不会产生欠账。

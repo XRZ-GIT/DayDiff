@@ -28,7 +28,7 @@ function scheduledAlarms(): Scheduled[] {
   } catch { return []; }
 }
 
-async function loadWanted(now: Date, exact: boolean) {
+async function loadWanted(now: Date, exact: boolean, saved: Scheduled[]) {
   const cut = Number(await settingGet('day_cut_hour') ?? '4');
   const book = dayKeyFor(now, cut);
   const range = IDBKeyRange.bound(book, addDays(book, PLAN_AHEAD_DAYS));
@@ -49,7 +49,8 @@ async function loadWanted(now: Date, exact: boolean) {
       ? [] : [{ slot, title: task?.title ?? '打开今日计划查看' }];
   });
   const revisionBySlot = new Map(plans.map(({ slot }) => [slot.id, slot.reminder_revision]));
-  const alarms = [...mustAlarms(plans, cut, snoozesFor(book)), ...taskAlarms(tasks, localISODate(now))];
+  const alarms = [...mustAlarms(plans, cut, snoozesFor(book), { now: now.getTime(), book, saved }),
+    ...taskAlarms(tasks, localISODate(now))];
   return { book, wanted: indexAlarms(alarms, revisionBySlot, exact) };
 }
 
@@ -72,7 +73,7 @@ async function sync(): Promise<NextReminder> {
   }
   const exact = await notifications.checkExactNotificationSetting()
     .then(result => result.exact_alarm === 'granted').catch(() => false);
-  const { book, wanted } = await loadWanted(now, exact);
+  const { book, wanted } = await loadWanted(now, exact, saved);
   const sent = elapsed.filter(row => row.date >= book);
   const { cancel, keep, add } = planNotifications(wanted, ours, visible, sent, now.getTime());
   if (cancel.size) await notifications.cancel({ notifications: [...cancel].map(id => ({ id })) });
@@ -107,7 +108,10 @@ export async function listenMustNotifications() {
     if (typeof date !== 'string' || !isValidDate(date) || !Array.isArray(ids) ||
       !ids.length || !ids.every(id => typeof id === 'string')) return;
     if (ids.every(id=>id.startsWith('task:'))) {
-      window.location.hash = ids.length === 1 ? '#/tasks?id='+encodeURIComponent(ids[0].slice(5)) : '#/tasks?filter='+encodeURIComponent('待跟进');
+      const target = ids.length === 1 ? '#/tasks?id='+encodeURIComponent(ids[0].slice(5)) : '#/tasks?filter='+encodeURIComponent('待跟进');
+      if (ids.length > 1 && window.location.hash === target) {
+        window.dispatchEvent(new Event('daydiff:tasks-filter'));
+      } else window.location.hash = target;
       return;
     }
     if (event.actionId === ACTION_SNOOZE) {
